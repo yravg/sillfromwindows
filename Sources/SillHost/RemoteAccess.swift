@@ -92,6 +92,8 @@ package final class RemoteAccess {
     private var homeUnavailable: String?
     private var announcedHomeDoor = false
     private var reachability: Reachability?
+    /// This Mac's Ethernet beside its Wi-Fi, as the Bonjour record says it (EthernetOffer).
+    private var ethernet: EthernetWatch?
     private var reach: Reachability.Snapshot?
     private var router: RouterAddress?
     private var routerInterface: String?
@@ -122,6 +124,29 @@ package final class RemoteAccess {
     private var requestExpiry: Task<Void, Never>?
     private var olderDeviceAt: Date?
 
+    // MARK: Pairing over the cable, asked on this Mac (CableAsk)
+
+    /// The switch, as HostConfig has it.
+    private var cableByItself = false
+    private var cableQuestions = CableQuestions()
+    /// What each question's Allow pairs, the interface its device is plugged into, and the devices' connections kept open
+    /// for the answer (`PairRequest.waits`; the newest few).
+    private struct CableWaiter {
+        let attempt: Door.PairAttempt
+        let cable: CableLink.Ancestry
+        let interface: String
+        var replies: [@Sendable (PairResult) -> Void] = []
+    }
+    private var cableWaiters: [Int: CableWaiter] = [:]
+    static let maxCableReplies = 4
+    /// The question on screen (one that was up when this Mac locked stays, behind the lock screen).
+    private var cableQuestion: RemoteStatus.CableQuestion?
+    private var cableLooks: Task<Void, Never>?
+    /// Why the last pairing over the cable was not saved.
+    private var cableSaveProblem: String?
+    /// The doors at which devices' connections stall one after another now (StallRun).
+    private var stalling: Set<DoorPolicy.Door> = []
+
     /// The app shows its pairing window; the CLI prints the link and the code.
     package var onPairingOffer: ((PairingOffer) -> Void)?
     /// The CLI: a fresh window after each use or expiry, for the whole run (not after five wrong
@@ -140,6 +165,13 @@ package final class RemoteAccess {
     /// A device paired by itself over the USB cable (its paired name and fingerprint): the app's
     /// notice. The core prints the line.
     package var onCablePaired: ((_ name: String, _ fingerprint: String) -> Void)?
+    /// A person paired a device with the code or the QR code this Mac showed; never a pairing over the cable, which needs nobody at
+    /// this Mac. QuantumDesk: the one moment a post-quantum key that cannot be used gives way to a new one.
+    var onPairedWithCode: ((_ name: String) -> Void)?
+    /// Shows this question about a device on the cable, or takes the one on screen away (nil); answered with
+    /// `answerCableQuestion`. Set before the coordinator attaches: without it (SillHost) nothing here can ask, and a device
+    /// on the cable gets the code.
+    package var onCableQuestion: ((RemoteStatus.CableQuestion?) -> Void)?
     /// The sessions a change cuts off (Remove, Require pairing turned on, Remote Access or internet
     /// access turned off), named as `closeSessions` names them: the coordinator marks them revoked at
     /// once, on the main actor as the change is decided (security scan finding 10, the review of
@@ -169,7 +201,7 @@ package final class RemoteAccess {
             let key = try store.loadOrCreateKey()
             let recognition = try store.loadOrCreateRecognitionKey()
             guard let id = HostIdentity(privateKey: key, recognitionKey: recognition) else {
-                throw IdentityStoreError("the key could not make a TLS identity")
+                throw IdentityStoreError(String(localized: "the key could not make a TLS identity"))
             }
             paired = try store.loadPaired()
             identity = id
@@ -183,35 +215,58 @@ package final class RemoteAccess {
         self.paired = paired
     }
 
+    /// This Sill's version as its Bonjour record says it (`v`, VersionTXT.value, #496): set by Sill.app before the
+    /// coordinator attaches; nil (SillHost, the bare binary) advertises none.
+    package var advertisedVersion: String?
+
     /// Called by the coordinator's init, before the server starts: the TXT record (the tag, and
     /// `p` on a TLS home door, from `requirePairing`) goes into the first registration.
-    func attach(server: StreamServer, status: HostStatus, macName: String, requirePairing: Bool) {
+    func attach(server: StreamServer, status: HostStatus, macName: String, requirePairing: Bool,
+                cablePairsByItself: Bool) {
         self.server = server
         self.status = status
-        self.macName = SafeText.label(macName).isEmpty ? "Mac" : SafeText.label(macName)
+        self.macName = NameRules.macName(macName).isEmpty ? "Mac" : NameRules.macName(macName)
         testHost = server.isTestHost
         homeTLS = server.homeTLS
         if case .closed(let why) = server.homeMode { homeUnavailable = why }
         self.requirePairing = requirePairing
+        cableByItself = cablePairsByItself
         askLimits = AskLimits(seconds: AskLimits.testSeconds(testHost: testHost, environment: ProcessInfo.processInfo.environment))
         guard let identity else { publish(); return }
-        let tls = homeTLS, box = trust
-        server.txtRecord = {
-            identity.txtRecord(homeDoor: tls ? HomeDoorTXT.value(requirePairing: box.snapshot.requirePairing) : nil)
+        let tls = homeTLS, box = trust, version = advertisedVersion
+        // This Mac's Ethernet, while it has it beside its Wi-Fi (EthernetOffer): said to the paired devices in the record,
+        // with the port the listener has by then, and again at every change.
+        let ethernet = EthernetWatch(onChange: { [weak server] offer in server?.ethernetChanged(EthernetOffer.line(offer)) })
+        server.txtRecord = { [weak server] in
+            identity.txtRecord(homeDoor: tls ? HomeDoorTXT.value(requirePairing: box.snapshot.requirePairing) : nil, version: version,
+                               ethernet: ethernet.said.flatMap { said in server?.port.map { EthernetTXT.Place(address: said.address, port: $0, link: said.link) } },
+                               cableAsks: tls && box.snapshot.cableAsks)
+        }
+        server.recordNamesPort = { ethernet.said != nil }
+        self.ethernet = ethernet
+        if testHost {
+            if let script = ProcessInfo.processInfo.environment["SILL_TEST_ETHERNET"].flatMap(EthernetOffer.testScript) {
+                server.testEthernet = { ethernet.said?.address }
+                ethernet.start(script: script)
+            }
+        } else {
+            ethernet.start(script: nil)
         }
         let door = RemoteServer(server: server, identity: identity, trust: trust)
         door.onListener = { [weak self] state in Task { @MainActor in self?.listenerChanged(state) } }
         let judgeHere: (Door.PairAttempt, @escaping @Sendable (PairResult) -> Void) -> Void = { [weak self] attempt, reply in
             Task { @MainActor in
                 guard let self else { reply(PairResult(ok: false, reason: PairResult.closed)); return }
-                reply(self.judge(attempt))
+                reply(self.judge(attempt, reply))
             }
         }
         door.onPairAttempt = judgeHere
+        door.onStalls = { [weak self] on in Task { @MainActor in self?.stallsChanged(.remote, on) } }
         self.door = door
         if let home = server.homeDoor {
             home.onPairAttempt = judgeHere
             home.onOlderSill = { [weak self] in Task { @MainActor in self?.olderDeviceSeen() } }
+            home.onStalls = { [weak self] on in Task { @MainActor in self?.stallsChanged(.home, on) } }
         }
         publishTrust()
         publish()
@@ -233,10 +288,12 @@ package final class RemoteAccess {
     package func apply(_ config: HostConfig) {
         guard identity != nil else { announceHomeDoor(); publish(); return }
         let wasOn = remoteAccess, wasInternet = internetAccess, wasRequired = requirePairing
+        let askedOverCable = cableByItself
         remoteAccess = config.remoteAccess
         remotePort = config.remotePort
         internetAccess = config.remoteAccess && config.internetAccess
         requirePairing = config.requirePairing
+        cableByItself = config.cablePairsByItself
         if wasOn, !remoteAccess {
             if let w = window.current, w.forRemote { window.close(.cancelled); windowClosed(.cancelled, reopen: false) }
             print("Remote access off.")
@@ -252,8 +309,10 @@ package final class RemoteAccess {
             door?.closeSessions(Goodbye.internetOff, matching: { $0.origin == .internet },
                                 line: { name, endpoint in "Internet access off: disconnecting \(name) at \(endpoint)." })
         }
+        if homeTLS, requirePairing != wasRequired || cableByItself != askedOverCable {
+            server?.updateService()      // `p` and `c` in the TXT record, in place
+        }
         if homeTLS, requirePairing != wasRequired {
-            server?.updateService()      // `p` in the TXT record, in place
             if requirePairing {
                 // The snapshot already refuses unpaired keys at the next handshake; these are the
                 // ones admitted while it was off.
@@ -307,13 +366,42 @@ package final class RemoteAccess {
     /// Saves Require pairing with the trust list, off signed by this Mac's key. Nil when saved;
     /// otherwise why not, and the caller keeps it as it was.
     package func saveRequirePairing(_ on: Bool) -> String? {
-        guard let store, let identity else { return identityProblem ?? "no identity" }
+        guard let store, let identity else { return identityProblem ?? String(localized: "no identity") }
         guard let record = RequirePairingValue.encode(on, macID: identity.macID, sign: { identity.signRecord($0) }) else {
             print("Require pairing: couldn’t sign it with this Mac’s key \(keyPlace).")
-            return "this Mac’s key couldn’t sign it"
+            return String(localized: "this Mac’s key couldn’t sign it")
         }
         do { try store.saveRequirePairing(record); return nil } catch {
             print("Require pairing: couldn’t save it \(keyPlace) (\(error)).")
+            return "\(error)"
+        }
+    }
+
+    /// Pair over the USB cable without asking, as the identity store keeps it (CableAsk.Record): on only when the record
+    /// carries this Mac's own signature; off, with a line, when it cannot be read or is another's.
+    package func storedCablePairing() -> Bool {
+        guard let store, let identity else { return false }
+        let record: Data?
+        do { record = try store.loadCablePairing() } catch {
+            print("Pairing over the cable: couldn’t read its setting \(keyPlace) (\(error)); this Mac asks.")
+            return false
+        }
+        let on = CableAsk.Record.decode(record, macID: identity.macID, verify: { identity.verifyRecord($0, signature: $1) })
+        if !on, let record, record != CableAsk.Record.off {
+            print("Pairing over the cable: the setting \(keyPlace) isn’t signed by this Mac’s key; this Mac asks.")
+        }
+        return on
+    }
+
+    /// Saves it, on signed by this Mac's key. Nil when saved; otherwise why not.
+    package func saveCablePairing(_ byItself: Bool) -> String? {
+        guard let store, let identity else { return identityProblem ?? "no identity" }
+        guard let record = CableAsk.Record.encode(byItself: byItself, macID: identity.macID, sign: { identity.signRecord($0) }) else {
+            print("Pairing over the cable: couldn’t sign its setting with this Mac’s key \(keyPlace).")
+            return "this Mac’s key couldn’t sign it"
+        }
+        do { try store.saveCablePairing(record); return nil } catch {
+            print("Pairing over the cable: couldn’t save its setting \(keyPlace) (\(error)).")
             return "\(error)"
         }
     }
@@ -347,7 +435,7 @@ package final class RemoteAccess {
     private func followRequest(named name: String?) {
         guard let name, window.isOpen, let r = pairingRequest, r.name == name, r.reason != "showing" else { return }
         requestExpiry?.cancel()
-        pairingRequest = RemoteStatus.PairingRequest(name: r.name, at: r.at, reason: "showing")
+        pairingRequest = RemoteStatus.PairingRequest(name: r.name, at: r.at, reason: "showing", asker: r.asker)
         publish()
     }
 
@@ -496,15 +584,139 @@ package final class RemoteAccess {
                                       wasPaired: route.pairedName != nil, origin: route.origin, t)
     }
 
-    /// Renames a paired device (the Mac's own label for it).
+    // MARK: The post-quantum identity (docs/post-quantum-plan.md, step 3; QuantumDesk)
+
+    /// This Mac's name as its devices know it.
+    var shownMacName: String { macName }
+
+    /// The Mac's ML-DSA-65 key, read or made now by QuantumKeyPolicy's rule for a connection. The desk asks once and keeps it.
+    func quantumKey() -> QuantumKeys.Loaded {
+        guard let own = identity?.fingerprint, let store = quantumStore() else { return .unusable(identityProblem ?? "no identity") }
+        return QuantumKeys.load(own: own, in: store)
+    }
+
+    /// A new one in the place of one that cannot be used, by its rule for a pairing (`onPairedWithCode`).
+    func renewQuantumKey() -> QuantumKeys.Renewed {
+        guard let own = identity?.fingerprint, let store = quantumStore() else { return .nothing }
+        return QuantumKeys.renew(own: own, in: store)
+    }
+
+    private func quantumStore() -> QuantumKeys.Store? {
+        guard let store else { return nil }
+        return QuantumKeys.Store(enclave: store.staysOnThisMac, read: store.loadQuantumKey, write: { record, _ in try store.saveQuantumKey(record) },
+                                 note: store.loadQuantumNote, setNote: store.saveQuantumNote)
+    }
+
+    /// The pin of the paired device of `fingerprint` (its P-256 key), and whether there is such a device now.
+    func quantumPin(of fingerprint: Data) -> (paired: Bool, pin: Data?) {
+        guard let d = paired.first(where: { $0.fingerprintData == fingerprint }) else { return (false, nil) }
+        return (true, QuantumIdentity.pin(d.quantumPin))
+    }
+
+    /// Pins `key` for the paired device of `fingerprint`: its first good proof (QuantumIdentity.Verdict.enroll). False when the
+    /// list could not be saved: nothing is pinned then, and its next session proves again.
+    func pinQuantum(_ key: Data, for fingerprint: Data) -> Bool {
+        guard let i = paired.firstIndex(where: { $0.fingerprintData == fingerprint }), QuantumIdentity.pin(paired[i].quantumPin) == nil else { return false }
+        var next = paired
+        next[i].quantumPin = Base64URL.encode(key)
+        do { try store?.savePaired(next) } catch {
+            print("Identity: \(DeviceNames.shown(next[i]))\u{2019}s post-quantum key could not be kept (\(error)).")
+            return false
+        }
+        paired = next
+        return true
+    }
+
+    /// Renames a paired device (the Mac's own name for it, DeviceNames.renaming): kept with its model, it wins
+    /// over the name the device gives itself until Use “‹own›”. An empty name is refused, as before.
     package func rename(fingerprint: String, to name: String) {
-        guard let i = paired.firstIndex(where: { $0.fingerprint == fingerprint }) else { return }
-        let clean = SafeText.label(name)
-        guard !clean.isEmpty else { return }
-        paired[i].name = clean
-        paired[i].model = nil
+        guard let i = paired.firstIndex(where: { $0.fingerprint == fingerprint }),
+              let next = DeviceNames.renaming(paired[i], to: name) else { return }
+        print("Devices: \(DeviceNames.shown(paired[i])) is now \u{201C}\(next.name)\u{201D} on this Mac.")
+        paired[i] = next
         save()
         publishTrust()
+        publish()
+        onNamesChanged?()
+    }
+
+    /// Use “‹own›” in Settings › Devices: the Mac's name for the device gone, the name it gives itself shown again.
+    package func useOwnName(fingerprint: String) {
+        guard let i = paired.firstIndex(where: { $0.fingerprint == fingerprint }), DeviceNames.isRenamed(paired[i]) else { return }
+        paired[i] = DeviceNames.usingOwn(paired[i])
+        print("Devices: \(DeviceNames.shown(paired[i])) goes by the name it gives itself again.")
+        save()
+        publishTrust()
+        publish()
+        onNamesChanged?()
+    }
+
+    /// What this Mac calls the paired device of `fingerprint` (DeviceNames.shown), nil for a key not on the list.
+    package func shownName(_ fingerprint: Data) -> String? {
+        paired.first { $0.fingerprintData == fingerprint }.map(DeviceNames.shown)
+    }
+
+    /// A session's card or the Devices pane changes with a name: the coordinator renames its cards.
+    var onNamesChanged: (() -> Void)?
+    /// When each key's record was last written for a name it heard, and the write waiting (DeviceNames.writeDelay).
+    private var nameWrites: [String: Double] = [:]
+    /// When each key's last change of name counted (DeviceNames.hearsChange).
+    private var nameHeard: [String: Double] = [:]
+    private var nameWritePending: Set<String> = []
+
+    /// A paired device named itself `own` (nil: none) in its hello or stats, `modelID` its hardware identifier:
+    /// the record changes in memory at once and is written at most once a minute for its key, the last value
+    /// winning (and at quit, `flushNames`). Only for a key on the trust list now (DeviceNames.heard decides
+    /// before this is called). One line per change.
+    func heard(fingerprint: Data, own: String?, modelID: String?) {
+        guard let i = paired.firstIndex(where: { $0.fingerprintData == fingerprint }) else { return }
+        let next = DeviceNames.hearing(paired[i], own: own, modelID: modelID)
+        guard next != paired[i] else { return }
+        let before = DeviceNames.shown(paired[i]), was = paired[i].ownName
+        if was != next.ownName {
+            let now = Date().timeIntervalSince1970
+            guard DeviceNames.hearsChange(last: nameHeard[next.fingerprint], now: now) else { return }      // with a later report
+            nameHeard[next.fingerprint] = now
+        }
+        paired[i] = next
+        if was != next.ownName {
+            print("Devices: \(before) (key \(RemoteIdentity.shortName(fingerprint))…) now calls itself "
+                  + (next.ownName.map { "\u{201C}\($0)\u{201D}" } ?? "nothing of its own") + ".")
+        }
+        publishTrust()
+        publish()
+        onNamesChanged?()
+        let key = next.fingerprint, now = Date().timeIntervalSince1970
+        guard !nameWritePending.contains(key) else { return }
+        let delay = DeviceNames.writeDelay(lastWrite: nameWrites[key], now: now)
+        nameWritePending.insert(key)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            Task { @MainActor in self?.writeNames(key) }
+        }
+    }
+
+    private func writeNames(_ key: String) {
+        guard nameWritePending.remove(key) != nil else { return }
+        nameWrites[key] = Date().timeIntervalSince1970
+        save()
+        print("Devices: saved the name of key \(String(key.prefix(6)))….")
+    }
+
+    /// At quit: every name heard and not yet written goes to the keychain.
+    package func flushNames() {
+        guard !nameWritePending.isEmpty else { return }
+        nameWritePending.removeAll()
+        save()
+    }
+
+    /// The Mac's own name changed (Settings › General's Name, or the computer name it follows): kind 20 and the
+    /// pairing link name it so from now on, and kind 18 goes to every device at once.
+    func setMacName(_ name: String) {
+        let clean = NameRules.macName(name)
+        let next = clean.isEmpty ? "Mac" : clean
+        guard next != macName else { return }
+        macName = next
+        broadcastIfChanged()
         publish()
     }
 
@@ -547,17 +759,28 @@ package final class RemoteAccess {
         publish()
     }
 
+    /// Devices' connections stall one after another at `door` before Sill sees a byte of them (StallRun), or no longer
+    /// do: the menu's item.
+    private func stallsChanged(_ door: DoorPolicy.Door, _ on: Bool) {
+        if on { stalling.insert(door) } else { stalling.remove(door) }
+        publish()
+    }
+
     /// Judges one kind 19 (a door hands it over; the reply goes back to it). An ask never reaches
     /// the window, whose unknown methods count as wrong codes: at home the ask rule decides, and
     /// the remote door never gets this far with one (it answers `closed` itself). A proof at the
-    /// remote door counts only for a window that door runs for.
-    private func judge(_ attempt: Door.PairAttempt) -> PairResult {
+    /// remote door counts only for a window that door runs for. `reply` is kept only for a device that waits while this Mac
+    /// asks its person (`question`): what this returns then says `waiting`.
+    private func judge(_ attempt: Door.PairAttempt, _ reply: @escaping @Sendable (PairResult) -> Void) -> PairResult {
         guard let identity else { return PairResult(ok: false, reason: PairResult.closed) }
         if attempt.request.method == PairRequest.ask {
             guard attempt.door == .home else { return PairResult(ok: false, reason: PairResult.closed) }
-            return ask(attempt, identity)
+            return ask(attempt, identity, reply)
         }
         if attempt.request.method == PairRequest.cancel {
+            if attempt.door == .home {
+                withdrawCableQuestion(key: attempt.deviceFingerprint, "no longer needs an answer")
+            }
             if attempt.door == .home { withdraw(asker: attempt.deviceFingerprint, name: Self.displayName(attempt.request), display: attempt.display) }
             return PairResult(ok: false, reason: PairResult.closed)
         }
@@ -573,10 +796,11 @@ package final class RemoteAccess {
         case .accept(let proofM):
             let name = SafeText.label(attempt.request.name)
             let model = attempt.request.model.map { SafeText.label($0) }.flatMap { $0.isEmpty ? nil : $0 }
-            var device = PairedDevice(fingerprint: Base64URL.encode(attempt.deviceFingerprint), name: name, model: model,
-                                      pairedAt: now, method: attempt.request.method)
-            // Re-pairing the same key replaces its record, keeping the iPhone or iPad it runs on.
-            device.cableDevice = paired.first { $0.fingerprint == device.fingerprint }?.cableDevice
+            let made = PairedDevice(fingerprint: Base64URL.encode(attempt.deviceFingerprint), name: name, model: model,
+                                    pairedAt: now, method: attempt.request.method)
+            // Re-pairing the same key replaces its record, keeping the iPhone or iPad it runs on and the Mac's own
+            // name for it (DeviceNames.repaired); the request's name is the device's own name now.
+            let device = DeviceNames.repaired(old: paired.first { $0.fingerprint == made.fingerprint }, new: made)
             // The snapshot is updated before kind 20 ok goes out, so the session dial that follows
             // is admitted.
             paired.removeAll { $0.fingerprint == device.fingerprint }
@@ -587,7 +811,9 @@ package final class RemoteAccess {
                   + "with \(attempt.request.method == PairRequest.qr ? "the QR code" : "the code").")
             pairingState = .paired(device.displayName)
             requestAnswered(by: attempt.deviceFingerprint)
+            withdrawCableQuestion(key: attempt.deviceFingerprint, "paired with the code")
             windowClosed(.used, reopen: true)
+            onPairedWithCode?(device.displayName)
             return PairResult(ok: true, proof: Base64URL.encode(proofM), macID: identity.macID, name: macName,
                               recognitionKey: Base64URL.encode(identity.recognitionKey))
         case .reject(let left):
@@ -625,12 +851,36 @@ package final class RemoteAccess {
     // MARK: The ask (docs/home-pairing-plan.md §4.2, §4.6)
 
     /// An ask at the home door: "pair me, now if you can, else show me your code".
-    private func ask(_ a: Door.PairAttempt, _ identity: HostIdentity) -> PairResult {
+    /// Over the cable CableAsk judges it first: with Pair over the USB cable without asking off, this Mac asks its person.
+    private func ask(_ a: Door.PairAttempt, _ identity: HostIdentity, _ reply: @escaping @Sendable (PairResult) -> Void) -> PairResult {
+        let device = a.cable?.serial.map(CableLink.deviceID)
+        let otherKey = device.map { id in
+            cableQuestions.otherKey(device: id, key: a.deviceFingerprint)
+                || DoorPolicy.otherKeyOfDevice(id, fingerprint: Base64URL.encode(a.deviceFingerprint),
+                                               paired: paired.map { ($0.fingerprint, $0.cableDevice) })
+        } ?? false
+        let judged = CableAsk.judge(onCable: a.cable != nil && a.request.cable == true && !otherKey, byItself: cableByItself,
+                                    keyPaired: isPaired(a.deviceFingerprint), canAsk: onCableQuestion != nil,
+                                    plugged: a.request.plugged == true,
+                                    refusal: device.flatMap { cableQuestions.refusal(device: $0, session: a.cable?.session, now: monotonic()) })
+        let pairsNow: Bool
+        switch judged {
+        case .rule(let cable):
+            pairsNow = cable
+        case .nothing:
+            return PairResult(ok: false, reason: PairResult.closed)
+        case .declined(let pause):
+            return CableAsk.declined(pause: pause, mac: macName, kind: a.cable?.productName ?? "device")
+        case .question:
+            guard let cable = a.cable, let device else { return PairResult(ok: false, reason: PairResult.closed) }
+            return question(a, cable, device: device, reply)
+        }
         let name = Self.displayName(a.request)
-        let from = a.origin == .direct ? "nearby" : (a.fromThisMac || a.origin == .loopback ? "on this Mac" : "on this network")
+        let from = a.origin == .direct ? String(localized: "nearby") : (a.fromThisMac || a.origin == .loopback ? String(localized: "on this Mac") : String(localized: "on this network"))
         let asker = PairingWindow.DeviceAsk(fingerprint: a.deviceFingerprint, source: a.display, from: from)
         let verdict = decideAsk(name: name, display: a.display, asker: asker, fromThisMac: a.fromThisMac,
-                                cable: a.cable, cableClaimed: a.request.cable == true)
+                                cable: a.cable, cableClaimed: a.request.cable == true, pairsNow: pairsNow,
+                                askerWords: DeviceNames.asker(own: SafeText.label(a.request.name), model: a.request.model.map { SafeText.label($0) }))
         guard verdict == .pairNow, let cable = a.cable else {
             return PairResult(ok: false, reason: DoorPolicy.reason(verdict))
         }
@@ -640,8 +890,11 @@ package final class RemoteAccess {
     /// The ask rule for one ask (or a kind 21 from an unpaired session: no cable), its line, and
     /// what it does: a window opened for it, the open one's code printed again on the CLI, the
     /// menu's request. Returns the rule's verdict; `pairNow` is the caller's to carry out.
+    /// `pairsNow`: whether the cable pairs by itself here (CableAsk). `askerWords`: the menu's words for the device (DeviceNames.asker; nil: the short of `name`, a kind 21's model
+    /// description).
     private func decideAsk(name: String, display: String, asker: PairingWindow.DeviceAsk, fromThisMac: Bool,
-                           cable: CableLink.Ancestry?, cableClaimed: Bool) -> DoorPolicy.Ask {
+                           cable: CableLink.Ancestry?, cableClaimed: Bool, pairsNow: Bool = true,
+                           askerWords: String? = nil) -> DoorPolicy.Ask {
         let now = monotonic()
         let deviceID = cable?.serial.map(CableLink.deviceID)
         let fingerprint = Base64URL.encode(asker.fingerprint)
@@ -653,12 +906,12 @@ package final class RemoteAccess {
         let asDevice = DoorPolicy.testAsksAsDevice(testHost: testHost, environment: ProcessInfo.processInfo.environment)
         let thisMac = fromThisMac && !asDevice
         let quietSince = askLimits.quietSince(fingerprint: asker.fingerprint, source: asker.source, now: now)
-        let verdict = DoorPolicy.ask(unlocked: SessionLock.shared.unlocked, cableSeen: cable != nil,
+        let verdict = DoorPolicy.ask(unlocked: SessionLock.shared.unlocked, cableSeen: cable != nil && pairsNow,
                                      cableClaimed: cableClaimed, otherKeyOfDevice: otherKey, windowOpen: window.isOpen,
                                      fromThisMac: thisMac, quiet: quietSince != nil,
                                      recentDeviceWindows: askLimits.recentWindows(now: now))
         logAsk(verdict, name: name, display: display, source: asker.source, now: now, cable: cable,
-               otherKey: otherKey, cableClaimed: cableClaimed, quietSince: quietSince)
+               otherKey: otherKey, cableClaimed: cableClaimed, pairsNow: pairsNow, quietSince: quietSince)
         switch verdict {
         case .pairNow:
             break
@@ -669,7 +922,9 @@ package final class RemoteAccess {
         case .openOnMac, .locked:
             break
         }
-        if let reason = DoorPolicy.menuRequest(verdict, fromThisMac: thisMac) { request(name: name, reason: reason, key: asker.fingerprint) }
+        if let reason = DoorPolicy.menuRequest(verdict, fromThisMac: thisMac) {
+            request(name: name, reason: reason, key: asker.fingerprint, asker: askerWords)
+        }
         return verdict
     }
 
@@ -677,8 +932,9 @@ package final class RemoteAccess {
     /// says why), then the snapshot, the line, the app's notice, and kind 20 ok with `method`
     /// "cable". A key already on the list gets the same ok with no line and no notice, and nothing
     /// saved but its device if it had none: a device that lost its saved Macs asks once more, and
-    /// an app asking in a loop shows nothing.
-    private func pairOverCable(_ a: Door.PairAttempt, _ cable: CableLink.Ancestry, _ identity: HostIdentity) -> PairResult {
+    /// an app asking in a loop shows nothing. `notice` false after Allow: the person who clicked it knows.
+    private func pairOverCable(_ a: Door.PairAttempt, _ cable: CableLink.Ancestry, _ identity: HostIdentity,
+                               notice: Bool = true) -> PairResult {
         let ok = PairResult(ok: true, macID: identity.macID, name: macName, recognitionKey: Base64URL.encode(identity.recognitionKey),
                             method: PairResult.cable)
         let fingerprint = Base64URL.encode(a.deviceFingerprint)
@@ -692,21 +948,23 @@ package final class RemoteAccess {
             requestAnswered(by: a.deviceFingerprint)
         }
         if let i = paired.firstIndex(where: { $0.fingerprint == fingerprint }) {
-            if paired[i].cableDevice == nil, let deviceID {
-                var next = paired
-                next[i].cableDevice = deviceID
-                if (try? store?.savePaired(next)) != nil { paired = next }
-            }
+            var next = paired
+            if next[i].cableDevice == nil, let deviceID { next[i].cableDevice = deviceID }
+            // Paired again: its post-quantum key is taken afresh, as from any pairing (one refused for a key it lost asks here).
+            next[i].quantumPin = nil
+            if next != paired, (try? store?.savePaired(next)) != nil { paired = next }
             pairedNow()
             return ok
         }
         let model = a.request.model.map { SafeText.label($0) }.flatMap { $0.isEmpty ? nil : $0 }
-        let device = PairedDevice(fingerprint: fingerprint, name: SafeText.label(a.request.name), model: model,
-                                  pairedAt: Date().timeIntervalSince1970, method: PairResult.cable, cableDevice: deviceID)
+        let device = DeviceNames.repaired(old: nil, new: PairedDevice(fingerprint: fingerprint, name: SafeText.label(a.request.name), model: model,
+                                                                       pairedAt: Date().timeIntervalSince1970, method: PairResult.cable,
+                                                                       cableDevice: deviceID))
         var next = paired
         next.append(device)
         do { try store?.savePaired(next) } catch {
             print("Cable pairing: \(device.displayName) at \(a.display) not paired: the paired devices could not be saved (\(error)).")
+            cableSaveProblem = "\(error)"
             return PairResult(ok: false, reason: PairResult.openOnMac)
         }
         paired = next
@@ -714,8 +972,120 @@ package final class RemoteAccess {
         publish()
         print("Paired \(device.displayName) (key \(RemoteIdentity.shortName(a.deviceFingerprint))…) over the USB cable (\(a.display)).")
         pairedNow()
-        onCablePaired?(device.displayName, fingerprint)
+        if notice { onCablePaired?(device.displayName, fingerprint) }
         return ok
+    }
+
+    // MARK: The question on this Mac (CableAsk)
+
+    /// This Mac asks its person about the device on the cable: one question per device, shown while the Mac is unlocked,
+    /// behind any other. Asking again while it is up adds nothing but a connection to answer on.
+    private func question(_ a: Door.PairAttempt, _ cable: CableLink.Ancestry, device: String,
+                          _ reply: @escaping @Sendable (PairResult) -> Void) -> PairResult {
+        guard let (id, new) = cableQuestions.ask(device: device, session: cable.session, key: a.deviceFingerprint) else {
+            return PairResult(ok: false, reason: PairResult.closed)       // its other key is asked about (judge says so first)
+        }
+        let unlocked = SessionLock.shared.unlocked, waits = a.request.waits == true
+        if new {
+            let interface = a.display.split(separator: "%").dropFirst().first.map(String.init) ?? a.interface ?? ""
+            cableWaiters[id] = CableWaiter(attempt: a, cable: cable, interface: interface)
+            print("Cable pairing: \(Self.displayName(a.request)) at \(a.display) asked to pair; "
+                  + (unlocked ? "asking on this Mac." : "asking once this Mac is unlocked."))
+        }
+        if waits {
+            cableWaiters[id]?.replies.append(reply)
+            if (cableWaiters[id]?.replies.count ?? 0) > Self.maxCableReplies {
+                cableWaiters[id]?.replies.removeFirst()(PairResult(ok: false, reason: PairResult.closed))
+            }
+        }
+        presentCableQuestion()
+        lookAtCables()
+        return CableAsk.waiting(unlocked: unlocked, waits: waits, mac: macName)
+    }
+
+    /// The first question on screen while this Mac is unlocked; none when there is none. One already up stays while it locks.
+    private func presentCableQuestion() {
+        let first = cableQuestions.first
+        if let up = cableQuestion, up.id == first?.id { return }
+        var next: RemoteStatus.CableQuestion?
+        if let first, SessionLock.shared.unlocked, let w = cableWaiters[first.id] {
+            let kind = w.cable.productName ?? "iPhone or iPad"
+            let asker = DeviceNames.asker(own: SafeText.label(w.attempt.request.name), model: nil)
+            next = RemoteStatus.CableQuestion(id: first.id, asker: asker.hasPrefix("\u{201C}") ? asker : nil, kind: kind)
+        }
+        guard next != cableQuestion else { return }
+        cableQuestion = next
+        publish()
+        onCableQuestion?(next)
+    }
+
+    /// Allow or Don't Allow, for question `id`; nothing when it is no longer up or this Mac is locked. Returns why an
+    /// allowed device was not saved; the question then stays.
+    package func answerCableQuestion(_ id: Int, allow: Bool) -> String? {
+        guard let identity, cableQuestion?.id == id, SessionLock.shared.unlocked, let w = cableWaiters[id] else { return nil }
+        let name = Self.displayName(w.attempt.request)
+        guard isPluggedIn(w) else {
+            withdrawCableQuestion(key: w.attempt.deviceFingerprint, "was unplugged")
+            return nil
+        }
+        let answer: PairResult
+        let now = monotonic()
+        if allow {
+            cableSaveProblem = nil
+            answer = pairOverCable(w.attempt, w.cable, identity, notice: false)
+            guard answer.ok else { return cableSaveProblem ?? "no reason given" }
+            _ = cableQuestions.answer(id, allow: true, now: now)
+        } else {
+            let q = cableQuestions.answer(id, allow: false, now: now)
+            let pause = q.map { cableQuestions.refusal(device: $0.device, session: $0.session, now: now) == .pause } ?? false
+            answer = CableAsk.declined(pause: pause, mac: macName, kind: w.cable.productName ?? "device")
+            askLimits.closedUnused(fingerprint: w.attempt.deviceFingerprint, source: w.attempt.display, now: now)
+            print("Cable pairing: \(name) at \(w.attempt.display) wasn’t allowed on this Mac.")
+        }
+        closeCableQuestion(id, answer)
+        return nil
+    }
+
+    /// The question of `key`'s device goes without an answer, and nothing is paired.
+    private func withdrawCableQuestion(key: Data, _ why: String) {
+        guard let q = cableQuestions.withdraw(key: key) else { return }
+        if let w = cableWaiters[q.id] { print("Cable pairing: \(Self.displayName(w.attempt.request)) \(why); no longer asking.") }
+        closeCableQuestion(q.id, PairResult(ok: false, reason: PairResult.closed))
+    }
+
+    private func closeCableQuestion(_ id: Int, _ answer: PairResult) {
+        for reply in cableWaiters.removeValue(forKey: id)?.replies ?? [] { reply(answer) }
+        presentCableQuestion()
+    }
+
+    private func isPluggedIn(_ w: CableWaiter) -> Bool {
+        server?.homeDoor?.cableNow(w.interface)?.serial == w.cable.serial
+    }
+
+    /// While a question waits, and only then, a look at its cable every `lookEvery` seconds (a registry read): unplugging
+    /// the device takes the question away.
+    private func lookAtCables() {
+        guard cableLooks == nil else { return }
+        cableLooks = Task { @MainActor [weak self] in
+            while let self, !self.cableQuestions.waiting.isEmpty {
+                try? await Task.sleep(for: .seconds(CableQuestions.lookEvery))
+                let waiters = self.cableWaiters
+                for q in self.cableQuestions.look({ q in waiters[q.id].map(self.isPluggedIn) ?? false }) {
+                    if let w = waiters[q.id] { print("Cable pairing: \(Self.displayName(w.attempt.request)) was unplugged; no longer asking.") }
+                    self.closeCableQuestion(q.id, PairResult(ok: false, reason: PairResult.closed))
+                }
+            }
+            self?.cableLooks = nil
+        }
+    }
+
+    /// This Mac was locked or unlocked: a waiting question comes up at the unlock, and the devices that wait hear what
+    /// their person has to do now.
+    func lockChanged() {
+        guard !cableWaiters.isEmpty else { return }
+        presentCableQuestion()
+        let now = CableAsk.waiting(unlocked: SessionLock.shared.unlocked, waits: true, mac: macName)
+        for w in cableWaiters.values { for reply in w.replies { reply(now) } }
     }
 
     /// A device paired over the cable: the window its own ask opened, if it is still up and the home
@@ -729,7 +1099,7 @@ package final class RemoteAccess {
     /// One line per ask (§4.11), at most one a minute per source address: a stranger asking in a
     /// loop would otherwise fill the log. Nothing for a pairing (its own line says so).
     private func logAsk(_ verdict: DoorPolicy.Ask, name: String, display: String, source: String, now: Double,
-                        cable: CableLink.Ancestry?, otherKey: Bool, cableClaimed: Bool, quietSince: Double?) {
+                        cable: CableLink.Ancestry?, otherKey: Bool, cableClaimed: Bool, pairsNow: Bool, quietSince: Double?) {
         if verdict == .pairNow { return }
         if let last = askLineAt[source], now - last < Self.askLineSpacing { return }
         askLineAt = askLineAt.filter { now - $0.value < Self.askLineSpacing }
@@ -749,7 +1119,8 @@ package final class RemoteAccess {
         }
         if verdict != .locked, let cable {
             let product = cable.productName ?? "device"
-            let why = otherKey ? "another key of this \(product) is paired" : (cableClaimed ? "it couldn’t be paired by itself" : "it didn’t find the cable on its side")
+            let why = otherKey ? "another key of this \(product) is paired"
+                : !pairsNow ? "this Mac doesn’t pair over the cable by itself" : (cableClaimed ? "it couldn’t be paired by itself" : "it didn’t find the cable on its side")
             print("Cable pairing: \(name) at \(display) not paired by itself (\(why)); \(outcome).")
         } else {
             print("Pairing: \(name) at \(display) asked to pair; \(outcome).")
@@ -775,8 +1146,8 @@ package final class RemoteAccess {
 
     /// The menu's "‹device› Wants to Pair" for 5 minutes (a "showing" one also ends with its window,
     /// and any ends once `key`, the device that asked, pairs).
-    private func request(name: String, reason: String, key: Data) {
-        let r = RemoteStatus.PairingRequest(name: name, at: Date(), reason: reason)
+    private func request(name: String, reason: String, key: Data, asker: String? = nil) {
+        let r = RemoteStatus.PairingRequest(name: name, at: Date(), reason: reason, asker: asker)
         pairingRequest = r
         requestKey = key
         publish()
@@ -953,10 +1324,11 @@ package final class RemoteAccess {
 
     private func publishTrust() {
         var map: [Data: String] = [:]
-        for d in paired { if let fp = d.fingerprintData { map[fp] = d.displayName } }
+        for d in paired { if let fp = d.fingerprintData { map[fp] = DeviceNames.shown(d) } }
         let open = window.isOpen, remoteOpen = remoteWindowOpen, on = remoteAccess, internet = internetAccess
         let required = requirePairing
         let names = reach?.serviceNames ?? [:]
+        let asks = !cableByItself && onCableQuestion != nil
         trust.update {
             $0.paired = map
             $0.pairingOpen = open
@@ -964,29 +1336,49 @@ package final class RemoteAccess {
             $0.remoteAccess = on
             $0.internetAccess = internet
             $0.requirePairing = required
+            $0.cableAsks = asks
             $0.serviceNames = names
+        }
+    }
+
+    /// Settings › Devices' rows, in pairing order: each device's shown name, two that would read alike told apart by
+    /// their model, then their key's first characters (DeviceNames.distinct, #118), the field Rename starts with,
+    /// "Calls itself" and Use “‹own›”. The previews draw it from sample records.
+    package static func summaries(_ paired: [PairedDevice], lastSeen: [String: (at: Date, route: String)]) -> [PairedDeviceSummary] {
+        let sorted = paired.sorted { $0.pairedAt < $1.pairedAt }
+        let titles = DeviceNames.distinct(sorted.map {
+            DeviceNames.Item(id: $0.fingerprint, title: DeviceNames.shown($0), model: $0.model,
+                             key: $0.fingerprintData.map(RemoteIdentity.shortName) ?? "?")
+        })
+        return sorted.map { d -> PairedDeviceSummary in
+            let prefix = d.fingerprintData.map(RemoteIdentity.shortName) ?? "?"
+            let seen = lastSeen[prefix]
+            var summary = PairedDeviceSummary(id: d.fingerprint, keyPrefix: prefix,
+                                              name: titles[d.fingerprint] ?? DeviceNames.shown(d), model: d.model,
+                                              pairedAt: Date(timeIntervalSince1970: d.pairedAt),
+                                              method: d.method, lastSeen: seen?.at, lastRoute: seen?.route)
+            summary.renameField = DeviceNames.shown(d)
+            summary.callsItself = DeviceNames.callsItself(d)
+            summary.useOwnTitle = DeviceNames.useOwnTitle(d)
+            return summary
         }
     }
 
     private func publish() {
         guard let status else { return }
-        let summaries = paired.sorted { $0.pairedAt < $1.pairedAt }.map { d -> PairedDeviceSummary in
-            let prefix = d.fingerprintData.map(RemoteIdentity.shortName) ?? "?"
-            let seen = lastSeen[prefix]
-            return PairedDeviceSummary(id: d.fingerprint, keyPrefix: prefix,
-                                       name: d.displayName, model: d.model, pairedAt: Date(timeIntervalSince1970: d.pairedAt),
-                                       method: d.method, lastSeen: seen?.at, lastRoute: seen?.route)
-        }
+        let summaries = Self.summaries(paired, lastSeen: lastSeen)
         let input = reach.map(Reachability.input)
         let homeDoor: RemoteStatus.HomeDoor
         if let why = homeUnavailable { homeDoor = .unavailable(why) } else if homeTLS { homeDoor = requirePairing ? .pairingRequired : .open } else { homeDoor = .plain }
-        let remote = RemoteStatus(remoteAccess: remoteAccess, internetAccess: internetAccess, listener: listenerState,
+        var remote = RemoteStatus(remoteAccess: remoteAccess, internetAccess: internetAccess, listener: listenerState,
                                   addresses: addresses(),
                                   vpnDown: reach.map { AddressList.vpnDown(setupVPNs: $0.setupVPNs, services: $0.services) } ?? [],
                                   lanAddress: input.flatMap(AddressList.lanAddress), router: routerState,
                                   addressName: addressNameText, pairing: pairingState, paired: summaries,
                                   identityProblem: identityProblem, homeDoor: homeDoor, pairingRequest: pairingRequest,
                                   olderDeviceAt: olderDeviceAt)
+        remote.connectionsStall = !stalling.isEmpty
+        remote.cableQuestion = cableQuestion
         status.update { $0.remote = remote }
     }
 
@@ -1004,7 +1396,8 @@ package final class RemoteAccess {
     private func currentInfo() -> MacInfo? {
         guard let identity else { return nil }
         return MacInfo(macID: identity.macID, name: macName, issuedAt: 0, remoteAccess: remoteAccess,
-                       remotePort: doorPort ?? remotePort, internet: internetAccess, addresses: reach == nil ? [] : addresses())
+                       remotePort: doorPort ?? remotePort, internet: internetAccess, addresses: reach == nil ? [] : addresses(),
+                       kind: ThisMac.kind)
     }
 
     /// Kind 18, signed, issued now: in every catalog right after kind 16.

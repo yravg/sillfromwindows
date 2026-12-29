@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var logWindow: LogWindowController?
     private var pairingWindow: PairDeviceWindowController?
     private var cableNotice: CableNoticeWindowController?
+    private var cableAsk: CableAskWindowController?
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,9 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Everything a launch starts, once no other Sill of this account is running.
     private func finishLaunching() {
-        let item = StatusItemController(model: model)        // "Starting…" until the host is up
-        statusItem = item
-        model.onPresentation = { [weak item] p in item?.show(p) }
+        DeviceKeyGuard.start()          // before the host: no device's key ever reaches Sill's own windows or menus
+        // "Starting…" until the host is up. None on the agents' gate's test host: it shows nobody anything.
+        if !AgentHost.isGate {
+            let item = StatusItemController(model: model)
+            statusItem = item
+            model.onPresentation = { [weak item] p in item?.show(p) }
+        }
         model.showSettings = { [weak self] tab in self?.showSettings(tab: tab) }
         model.settingsWindowForTests = { [weak self] in self?.settingsWindow }
         model.showLog = { [weak self] in self?.showLog() }
@@ -63,6 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         model.showCableNotice = { [weak self] notice in self?.showCableNotice(notice) }
+        model.showCableQuestion = { [weak self] question in self?.showCableQuestion(question) }
+        model.bringCableQuestionForward = { [weak self] in self?.cableAsk?.bringForward() }
         // Settings › Devices' "Show the pairing window to screen sharing": a pairing window already
         // made follows a change at once, on screen or not (one made later reads it as it is made).
         model.settings.onPairingWindowSharingChange = { [weak self] in self?.pairingWindow?.applySharing() }
@@ -91,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminating { return .terminateNow }
         terminating = true
+        Reopener.quits()        // a crash on the way out opens nothing
         // Lock this Mac when the last device leaves: nothing locks it from here on, though an update's install step
         // or a full-screen window below makes the quit wait (a quit is this Mac's own user).
         model.coordinator?.quitBegins()
@@ -118,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// failure of the new version), then the streamed window home and the virtual display gone.
     private func quit() -> NSApplication.TerminateReply {
         model.updater.willQuit()
+        model.remote?.flushNames()   // a device's name heard within the last minute and not yet written (DeviceNames)
         let coordinator = model.coordinator
         guard let c = coordinator, c.stagedWindowIsFullScreen else {
             HostShutdown.releaseForQuit(coordinator: coordinator)
@@ -165,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func showPairing(_ offer: RemoteAccess.PairingOffer) {
         let controller = pairingWindow ?? PairDeviceWindowController(model: model)
         pairingWindow = controller
-        controller.show(offer)
+        controller.show(offer, quietly: model.pairingShowsQuietly)
     }
 
     /// The one cable notice window, beside the pairing window: made once, shown for each pairing.
@@ -173,5 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = cableNotice ?? CableNoticeWindowController(model: model)
         cableNotice = controller
         controller.show(notice)
+    }
+
+    /// The question about a device on the USB cable, or its window away (nil).
+    func showCableQuestion(_ question: RemoteStatus.CableQuestion?) {
+        guard question != nil || cableAsk != nil else { return }
+        let controller = cableAsk ?? CableAskWindowController(model: model)
+        cableAsk = controller
+        controller.show(question)
     }
 }

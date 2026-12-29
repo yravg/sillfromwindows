@@ -1,5 +1,10 @@
 # The Mac's sound on the device — the plan
 
+Since 2026-11-18 (branch `sill-audio`) `AudioEncoder`, `AudioDecoder`, `AudioPlayout` and the packetizer
+(`PCMChunk`, `AudioBlock`, `AudioPacketizer`) are in `Sources/SillAudio`, a library both apps link, and
+`AudioKey`, `AudioSourceRule`, `PCMLayout` and `AudioBufferTally` in `Sources/SillHost/AudioSourceRule.swift`;
+the paths below are those of before.
+
 2026-09-26. It stands alone: the implementer needs no other design document. Written from a
 read-only survey of origin/main at 8b0d418 ("Merge pull request #18", update-notice), of the
 `remote-pacing` branch at 3126821 ("remote pacing counts bytes") and of the plans that hold message
@@ -77,6 +82,10 @@ and Sill.app saves it as a menu click), and no bar has a Sound button (Q10): the
 is the **Mute** switch right under Send Audio (off by default). The last section, "Two switches in the device's
 Settings panel", has the changes and their checks; the sections above keep the design as it was,
 each marked where it changed.
+
+**The Sound key (2026-12-27).** Noah: "For the sound key, your pick of C. I think we should go with C." The key
+row has Sound beside Mic and Camera: Q10's "no bar has a Sound button" holds for the bar with Apps and
+Settings alone since. The section "The Sound key", the last one, says how it works.
 
 ---
 
@@ -316,7 +325,7 @@ the device's own delays.
   (2026-10-20):** no Sound button in Larger Picture's row 1, which stays main's (Apps, Menus while
   the Mac sent its menus, Aa, Keyboard, Desktop, Settings); there, as in a Slide Over, the panel's
   switch is the only Sound control (Q10, as the beta took it; §7.6). **Since 2026-10-27 (Noah): no
-  Sound button in any bar.** The device's own control is the **Mute** switch right under Send Audio in the
+  Sound button in any bar** (since 2026-12-27 the key row has a Sound key: the last section). The device's own control is the **Mute** switch right under Send Audio in the
   Settings panel (on mutes; off by default), for every Mac with sound, Send Audio on or off (the last section).
 
 ### Not in this step
@@ -332,7 +341,8 @@ the device's own delays.
 - Sound while the app is in the background (no `UIBackgroundModes`). Since Picture in Picture (#291,
   docs/picture-in-picture-plan.md) the Info.plist has the audio mode, which iOS needs for Picture in
   Picture: the sound plays with the app away only while that window plays the picture
-  (`PictureInPicturePolicy.soundHeard`), and never otherwise.
+  (`PictureInPicturePolicy.soundHeard`), or since 2026-12-28 while this device's microphone goes on under Sill's Live
+  Activity (`LiveActivities.hearsMac`: a call), and never otherwise.
 
 ---
 
@@ -694,6 +704,14 @@ epoch counter, and what the coordinator and the server see of them.
   40, 80 and every 160 s while the tries keep failing (`AudioSourceRule.retryIn`); the key is the
   coordinator's as it is then, never the one that failed (another source, another display, none).
   Each try says `Audio: trying Safari's sound again.` before its start line.
+- **A start that macOS never answers (#706, 2026-12-26)** is the one failure of the sound that can reach the picture: in a
+  report every picture's start waited in macOS's capture service behind a sound start that hung there. After one start
+  with no answer in 2 s (`AudioStart`) the sound is left off (`AudioNoAnswer`): no retry, whatever is picked and however
+  often the picture stops, until another device that plays sound connects, or Send Audio is turned off and on, which has
+  one try. A start that fails with an answer keeps the retry above. An answer that comes later is logged and its capture
+  stopped; one at most 10 s late was a busy Mac's (`AudioNoAnswer.busy`), and the retry above goes on after it. After an unlock the
+  picture is asked for first (`LockPolicy.pictureFirst`). This makes the black picture rarer; it does not end it: the
+  first start can hang too, and only macOS can let go of it.
 - **Status:** `HostStatus.audio` (§4.8), and `audioNote` for kind 16.
 
 #### 4.6 `StreamServer.swift`
@@ -749,6 +767,8 @@ epoch counter, and what the coordinator and the server see of them.
     (a filter of the same kind as the picture's, :1065-1074), or `.test` on a synthetic host;
     `.none` → `.none`. The picture always starts first.
   - On `onAudioListenersChanged`.
+  - **Since 2026-12-26:** when no device has heard the sound for 5 s, and when one hears it again
+    (`onAudioHeardChanged`, `AudioIdle`), unless a select is under way, whose end asks.
   - In `adopt` (:568-586), when `sendAudio` changed, with the one "Settings:" line every knob gets:
     at once when nothing is switching, else not (`switching`): the select committing the change
     sets `active` once its picture has started, and the didSet follows then.
@@ -796,7 +816,7 @@ Mac", "Test Tone"), `devices` (how many get it), `problem: String?`.
 | Its first buffer | `Audio: first buffer 1024 frames, 48000 Hz, 2 channels, 32-bit float, non-interleaved, 9 ms after its time stamp.` |
 | A minute after it | `Audio: first minute: 2812 buffers, time stamps at most 0.3 ms from contiguous, 0 gaps, 1406 silent.` ("silent": every sample zero) |
 | The encoder, each epoch | `Audio encoder: AAC-ELD 48 kHz stereo, 512 frames a packet (10.7 ms), 128 kbps, codec delay 256 frames.` |
-| It stops | `Audio stopped: nothing streams.` · `Audio stopped: no connected device plays sound.` · `Audio stopped: Send Audio is off.` · `Audio stopped: Sill is quitting.` |
+| It stops | `Audio stopped: nothing streams.` · `Audio stopped: no connected device plays sound.` · `Audio stopped: no connected device can hear it.` (since 2026-12-26: each muted or away for 5 s) · `Audio stopped: Send Audio is off.` · `Audio stopped: Sill is quitting.` |
 | A start fails | `Audio: could not capture Safari's sound: <error>. The picture is unaffected.` |
 | It ends by itself | `Audio capture ended: <error>. The picture is unaffected.` |
 | The same source again (since #365; by itself or at the next select) | `Audio: trying Safari's sound again.`, before its start line |
@@ -1055,7 +1075,7 @@ and dropped, jumps.
   start, read the latencies again and reset.
 - **No `UIBackgroundModes`:** in the background the app is not heard. (Since #291 the audio mode is
   there for Picture in Picture: heard in the background only while its window plays the picture;
-  docs/picture-in-picture-plan.md.)
+  docs/picture-in-picture-plan.md. Since 2026-12-28 also in a call that goes on through the microphone.)
 - **DEBUG `-SillSoundSink manual`:** the engine in manual rendering mode
   (`enableManualRenderingMode(.offline, format:maximumFrameCount:)`): it never opens an output
   device and the session is never activated, so nothing can reach a speaker, the simulator's (the
@@ -1098,7 +1118,8 @@ switch is **Mute** (on mutes: `soundMuted`, remembered, never sent), right under
 for every Mac with sound whether Send Audio is on or off (`macHasSound`: its kind 16 carries
 `sendAudio`), so a device keeps itself silent before any device turns the sound on; VoiceOver's
 label "Mute sound from ‹Mac›"; the footnote "Silences ‹Mac›’s sound on this ‹device› alone; ‹Mac›
-keeps sending it and playing it." Headphones taken out still mute, and the switch shows it. What
+keeps sending it and playing it." (Since 2026-12-27 "Mute silences just this ‹device›. Everything else keeps
+playing.", which stays true of a Mac that stops sending what nobody hears.) Headphones taken out still mute, and the switch shows it. What
 follows is the design as it was built.
 
 Only while `soundAvailable`; at each layout's button size, one button's width taken from the
@@ -2451,3 +2472,82 @@ it on this ‹device› alone; ‹Mac› keeps sending and playing it." and, whi
 muted."; `muteFooter` is gone. Mute was off by default already (`soundMuted` reads `Sill.soundMuted`,
 false when unset); an iPad that ran the beta's bar button may carry a saved true, which the row shows.
 The results above photographed Mute first in This iPad; the panel's photos change by that row's place.
+
+## Silence is not sent (2026-12-23, branch `battery-wins`)
+
+Why: in 58 of the 67 first minutes the log tells of, every buffer was silent (`AudioBufferTally`: every sample zero), and the Mac
+sent it all the same, 100 packets a second. The device's rule 14 (its output off after 10 s without a packet) never met a gap, so
+its sound hardware ran for whole sessions of silence, and the packets kept its Wi-Fi from ever resting.
+
+- **The Mac** (`AudioQuiet`, in `AudioPipeline.took`): after 10 s in which every sample was exactly zero, nothing is encoded or
+  sent. The capture goes on, so the first sound is seen in the buffer it comes in, and that buffer goes out whole, at once, as a
+  new segment behind one packet of silence (`AudioPacketizer.lead`): the codec's priming and the device's 5 ms fade in fall on the
+  silence. Pure silence only: the quietest hiss is sent, for ever if it lasts. `aud.rest` counts the buffers left out.
+- **The device** (`AudioPlayout`, rule 15): its output has been off since 10 s after the last packet, and starting it takes longer
+  than the first packet can wait, so its start was dropped as late (85 ms of it in the check, for an output that takes 120 ms). Now
+  the sound waits for the output instead: it plays from its first frame, later than it is due by what the start took (at most
+  300 ms), and the time is given back by single frames, 1.5 ms a second (100 ms in about a minute), with no jump. So a video that
+  starts after a silence has its sound up to about a tenth of a second behind the picture at first, in step within a minute; a
+  notification's sound is whole.
+- **The cover** (rule 2) of the link before a stretch of 10 s without packets counts for the first 10 s after it, so a link that
+  needed a wide one does not lose packets as late at every sound that ends a silence.
+- **Who gets it**: only devices that say `soundRests` in their hello. One older device listening, and all get the silence.
+- **A recording** (`RecordedSound`) writes silence where no packets came, so its track is as long as its picture, as before.
+- Not known: how long a real device's output takes to start, on its speaker and on Bluetooth.
+
+### A muted device gets none (the same day)
+
+A muted device tells the Mac that it takes no sound now (kind 65, `DeviceTakes`: `{"sound":false}`), to a Mac whose window list says
+`deviceTakes`; `{}` when it is unmuted, or while it records the stream, whose movie has the sound whatever Mute says. The Mac sends
+that device none, and encodes none while every device that plays the sound is muted (`AudioPipeline.setHeard`, `aud.unheard`). For
+the first 5 s the capture goes on (the next section), so unmuting costs one round trip and the start of the device's output: the sound
+is joined where it is, and what was played before it was ready is not made up. An older device never says it and an older Mac is never
+told: the sound is sent as before.
+
+### Nobody hears it: the capture stops (2026-12-26, branch `sound-idle`)
+
+While every device was muted or away the Mac went on capturing its sound, 50 buffers a second here, and threw it away. Now
+(`AudioIdle`, asked by `StreamCoordinator.audioKey`):
+
+- **It stops** once no connected device has heard the sound for 5 s: each that plays it is muted, or its person has left Sill (kind 65).
+  Shorter than that and nothing changes. One device that hears it is enough to keep it, and an older device, which never says kind 65,
+  always hears it. The log: "Audio stopped: no connected device can hear it."
+- **It starts again** at once when one hears it, by the same way as every start (`AudioPipeline.follow`): bounded, one at a time, a new
+  epoch, and a start that fails tried again by `AudioSourceRule`. While nobody hears it nothing is started or tried.
+- **The picture comes first**: neither is asked for during a switch of what streams, whose end asks (`active`'s didSet). The picture is
+  never touched.
+- **What it costs**: after a stop, unmuting waits for a capture to start. The log of one Mac over four days, 178 starts: 0.15 s from
+  asking to the first buffer in the middle, 0.27 s at the 95th of a hundred, 0.48 s at most. What played meanwhile is not made up, also
+  for a recording begun while muted. And it is one more start of the sound for each longer mute, so one more chance of a start that
+  macOS never answers (#706).
+- While it rests, the Mac's menu does not say "sound" and no problem of the sound is shown, as with no device that plays it.
+
+### The Sound key (2026-12-27)
+
+Noah asked for the sound in the key row beside Mic and Camera, saw three ways drawn, and chose the third: "For the sound
+key, your pick of C. I think we should go with C." (`SoundKey`, `KeyRow.soundCap`, `ShareKeys`; checked by `Tests/checks/sound-key`
+and `phone-key-row`.) Send Audio and Mute stay in Settings as they were, and the key and the switches always agree.
+
+| The key | When | A tap |
+|---|---|---|
+| Blue, "Sound" | This device plays the Mac's sound | Mutes this device |
+| Grey with a slash, "Muted" | Send Audio is on and this device is muted, by the key, in Settings or as its headphones came out | Brings the sound back here |
+| Grey with a slash, "Sound" | Send Audio is off, whatever this device's Mute says | Send Audio on for every device, and this one unmuted |
+| Orange, "Sound" | Send Audio is on and the Mac says why no sound comes (kind 16's `audioNote`) | Settings at Send Audio, where the reason is |
+| None | A Mac without sound (`sendAudio` nil), or Sound Key off | |
+
+- **Press and hold** opens iOS's own menu: Mute This ‹device›, and Send Audio "On every connected device", each with its check mark.
+  VoiceOver has Send Audio as an action of the key.
+- **The orange key never asks the Mac again by itself.** A start of the sound that macOS leaves unanswered can hold up the
+  picture's start (#706). Trying again is Send Audio off and on, by hand. The key goes by the note's being there, never by its words, so
+  it is orange too for a capture that failed with an answer, which the Mac tries again by itself; the key turns blue when that works.
+- **The other devices** say "Sound is off for every device" over the picture for four seconds when Send Audio goes off and it was
+  not they who asked (`SoundKey.tellsOff`). A device is not told who did it, so the line names nobody.
+- **The wire: nothing new.** Send Audio goes as Settings sends it (kind 17, from any device, paired or not, home or away:
+  `DeviceSettings.accepted`), and comes back in kind 16. Mute is this device's own; the Mac hears only that no sound is taken (kind 65).
+  A Mac of the beta (2026-10-20 to 27) refuses a device's Send Audio, and the key goes back by itself. A Mac before kind 65 goes on
+  sending to a muted device, as with the Mute switch.
+- **Sound Key**, Settings › Keyboard and Dictation › Keys: the key itself, on unless turned off. It turns no sound on or off.
+- **The row.** Mic, Sound, Camera, Flip, right after shift. With Sound in it a phone's caps stand closer than 8 pt, 5 at the
+  least, where one more then fits at 44 pt (`PhoneKeyRow.gap`), and the inner display's go down to 38 pt so that no arrow leaves the
+  first view (`narrowest`). A row that holds all of its caps stands still (`Strip.still`).

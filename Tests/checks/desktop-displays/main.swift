@@ -286,6 +286,191 @@ check(!D.tapSendsNext(desktopStreams: true, displays: nil, current: nil), "a Mac
 check(!D.tapSendsNext(desktopStreams: false, displays: 3, current: 1), "a window streaming: a tap picks the Desktop")
 check(!D.tapSendsNext(desktopStreams: true, displays: 0, current: nil), "no stop: a tap picks the Desktop")
 
+// MARK: The Virtual Desktop's stop (phase 2b of docs/virtual-desktop-plan.md as revised 2026-11-18, §3)
+
+let vd = display(66, "SILL-DESKTOP-UUID", x: 1512, y: 0, w: 1218, h: 800, role: .sillDesktop, hz: 60, name: "Sill Desktop")
+eq(D.candidates(listed + [vd], main: 1).map(\.id), [1, 4, 2], "its switch off: Sill's Desktop display no stop, as before")
+let withVD = D.candidates(listed, main: 1, virtualDesktop: true)
+eq(withVD.map(\.id), [1, 4, 2, 0], "its switch on, none made yet: the last stop, with no display (ID 0)")
+check(withVD.last.map { $0.role == .sillDesktop && $0.uuid == D.virtualDesktopChoice && $0.name == "Virtual Desktop" && $0.frame == .zero } == true,
+      "…its role, its choice's key and its name")
+let madeVD = D.candidates(listed + [vd], main: 1, virtualDesktop: true)
+eq(madeVD.map(\.id), [1, 4, 2, 66], "made: the last stop is its display")
+check(madeVD.last.map { $0.uuid == D.virtualDesktopChoice && $0.name == "Virtual Desktop" && $0.frame == vd.frame && $0.refreshHz == 60 } == true,
+      "…kept by its choice's key, not the display's UUID, named Virtual Desktop, with its display's frame and rate")
+var goneVD = vd
+goneVD.online = false
+eq(D.candidates(listed + [goneVD], main: 1, virtualDesktop: true).map(\.id), [1, 4, 2, 0], "its display gone (offline): a stop with no display again")
+var stageToo = vd
+stageToo.role = .stage
+eq(D.candidates(listed + [stageToo], main: 1, virtualDesktop: true).map(\.id), [1, 4, 2, 0], "the stage's display is never taken for it")
+eq(D.candidates([sills], main: 1, virtualDesktop: true).map(\.id), [0], "no screen: the Virtual Desktop alone, one stop")
+eq(D.candidates([vd], main: 66, virtualDesktop: true).map(\.id), [66], "no screen and Sill's display made: it alone, one stop")
+eq(D.resolve(chosen: D.virtualDesktopChoice, among: withVD)?.id, 0, "chosen: the Virtual Desktop's stop, before its display exists")
+eq(D.resolve(chosen: D.virtualDesktopChoice, among: madeVD)?.id, 66, "chosen: its display, once made")
+eq(D.resolve(chosen: D.virtualDesktopChoice, among: madeVD, mainOnly: true)?.id, 1, "locked or off console: the main display")
+eq(D.resolve(chosen: D.virtualDesktopChoice, among: D.candidates(listed, main: 1))?.id, 1, "its switch turned off: the main display")
+// The stop the Desktop streams (`streamed`): the Virtual Desktop's before its display exists shows the main display meanwhile.
+eq(D.streamed(chosen: D.virtualDesktopChoice, among: withVD)?.id, 1, "streamed: the Virtual Desktop chosen before it exists: the main display meanwhile")
+eq(D.streamed(chosen: D.virtualDesktopChoice, among: madeVD)?.id, 66, "streamed: once made, its display")
+eq(D.streamed(chosen: D.virtualDesktopChoice, among: madeVD, mainOnly: true)?.id, 1, "streamed: locked, the main display")
+eq(D.streamed(chosen: "BENQ-R", among: withVD)?.id, 2, "streamed: a screen chosen, that screen")
+eq(D.streamed(chosen: nil, among: withVD)?.id, 1, "streamed: nothing chosen, the main display")
+let vdFirst = [D.virtualStop([])] + c
+eq(D.streamed(chosen: D.virtualDesktopChoice, among: vdFirst)?.id, 1, "streamed: the first stop that has a display, not the stop before it")
+eq(D.streamed(chosen: D.virtualDesktopChoice, among: D.candidates([sills], main: 1, virtualDesktop: true))?.id, nil,
+   "streamed: the Virtual Desktop alone, not made: none (the host's own display then)")
+for chosen in [nil, "BENQ-R", "GONE", D.virtualDesktopChoice] {
+    for among in [c, withVD, madeVD, [D.Display]()] {
+        for locked in [false, true] {
+            let r = D.resolve(chosen: chosen, among: among, mainOnly: locked), st = D.streamed(chosen: chosen, among: among, mainOnly: locked)
+            check(r?.id == 0 ? st?.id == among.first(where: { $0.id != 0 })?.id : st?.id == r?.id,
+                  "streamed is resolve's but a stop with no display: \(String(describing: chosen)) among \(among.map(\.id)) locked \(locked)")
+        }
+    }
+}
+eq(D.next(after: 2, in: withVD)?.id, 0, "from the last screen: the Virtual Desktop's stop (a step onto it makes it)")
+eq(D.next(after: 66, in: madeVD)?.id, 1, "from the Virtual Desktop: back to the main display")
+eq(D.number(of: 66, in: madeVD), 4, "its number: the last")
+eq(D.virtualNumber(in: madeVD), 4, "the list's desktopVirtual: 4 of 4")
+eq(D.virtualNumber(in: withVD), 4, "…before its display exists too")
+check(D.virtualNumber(in: c) == nil, "no Virtual Desktop among the stops: none")
+check(D.virtualNumber(in: D.candidates([vd], main: 66, virtualDesktop: true)) == nil, "one stop: none, as the list sends no stops then")
+let onVD = D.button(displays: 3, current: 3, names: ["Built-in Retina Display", "DELL U2723QE", "Virtual Desktop"], desktopStreams: true, virtual: 3)
+eq(onVD.symbol, "rectangle.dashed", "on the Virtual Desktop: a dashed screen")
+eq(onVD.label, "Virtual", "…over Virtual")
+check(onVD.dots == 3 && onVD.lit == 3 && onVD.steps, "…with its dots, and a tap steps")
+eq(onVD.accessibilityValue, "Virtual Desktop, 3 of 3", "VoiceOver: Virtual Desktop, 3 of 3")
+check(onVD.accessibilityLabel == "Desktop" && onVD.accessibilityHint == "Shows the next display.", "VoiceOver's label and hint as on any stop")
+let offVD = D.button(displays: 3, current: 2, names: ["A", "DELL U2723QE", "Virtual Desktop"], desktopStreams: true, virtual: 3)
+check(offVD.symbol == "desktopcomputer" && offVD.label == "Desktop 2" && offVD.accessibilityValue == "Display 2 of 3, DELL U2723QE",
+      "another stop: a screen, as before")
+let backToVD = D.button(displays: 3, current: 3, names: nil, desktopStreams: false, virtual: 3)
+check(backToVD.symbol == "rectangle.dashed" && backToVD.label == "Virtual" && backToVD.dots == 0 && !backToVD.steps
+      && backToVD.accessibilityHint == "Shows the Mac’s desktop.",
+      "a window streaming, the Virtual Desktop the stop a tap brings back: its look, no dots, a tap picks the Desktop")
+let older = D.button(displays: 3, current: 3, names: ["Built-in Retina Display", "DELL U2723QE", "Virtual Desktop"], desktopStreams: true)
+check(older.symbol == "desktopcomputer" && older.label == "Desktop 3" && older.accessibilityValue == "Display 3 of 3, Virtual Desktop",
+      "a 0.6.2 device, which knows no desktopVirtual: Desktop 3, its name read out")
+eq(D.button(displays: 1, current: 1, names: nil, desktopStreams: true, virtual: 1), today, "one stop, the Virtual Desktop alone (a Mac with no screen): today's button")
+eq(D.label(displays: 3, current: 3, virtual: 3), "Virtual", "the label alone: Virtual")
+eq(D.label(displays: 3, current: 2, virtual: 3), "Desktop 2", "…on another stop: Desktop 2")
+check(today.symbol == "desktopcomputer", "today's button: a screen")
+check(D.virtualSymbol == "rectangle.dashed" && D.desktopSymbol == "desktopcomputer" && D.virtualLabel == "Virtual"
+      && D.virtualDesktopName == "Virtual Desktop" && D.virtualDesktopChoice == "sill-virtual-desktop", "the words and the symbols")
+
+// MARK: Back from an app in the Mac's full screen (Noah, 2026-12-23)
+
+let backFrom = D.button(displays: 3, current: 2, names: ["A", "DELL U2723QE", "C"], desktopStreams: false, returns: true)
+check(backFrom.label == "Desktop 2" && backFrom.dots == 0 && backFrom.steps && backFrom.accessibilityHint == "Goes back from the full-screen app to the desktop."
+      && backFrom.accessibilityValue == "Display 2 of 3, DELL U2723QE" && backFrom.symbol == "desktopcomputer", "the app streams: the stop the button brings back, and what a tap does")
+let backOn = D.button(displays: 3, current: 2, names: nil, desktopStreams: true, returns: true)
+check(backOn.label == "Desktop 2" && backOn.dots == 3 && backOn.lit == 2 && backOn.steps && backOn.accessibilityHint == D.returnsHint, "the Desktop shows the app: its place as ever, and the hint is not the next display's")
+let backOne = D.button(displays: nil, current: nil, names: nil, desktopStreams: true, returns: true)
+check(backOne.label == "Desktop" && backOne.dots == 0 && backOne.steps && backOne.accessibilityHint == D.returnsHint && backOne.accessibilityLabel == D.todaysLabel && backOne.accessibilityValue == nil,
+      "one stop: today's button, whose tap goes back")
+check(D.stepHold(desktopStreams: false, displays: 3, current: 2, names: nil, virtual: nil) == nil, "and nothing is kept on the button for it while a window streams")
+
+// MARK: Start on the Virtual Desktop (Noah, 2026-12-22): which stop first, and the order the button counts in
+
+check(D.startKey == "startOnVirtualDesktop" && !D.startDefaultOn && D.startGeneration == 1, "the device's switch: its key, off by default, generation 1")
+check(!D.startOffered(host: nil) && !D.startOffered(host: 0) && D.startOffered(host: 1) && D.startOffered(host: 2), "offered by a Mac that says 1 or more")
+// Which stop first.
+for stops in [withVD, madeVD] {
+    let made = stops.last?.id != 0 ? "made" : "not made yet"
+    check(D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: stops), "asked, nothing streaming, nothing chosen: the Virtual Desktop first (\(made))")
+    check(D.startsOnVirtual(asked: true, idle: true, chosen: D.virtualDesktopChoice, among: stops), "…the Virtual Desktop the last chosen: a start on it too (\(made))")
+    check(!D.startsOnVirtual(asked: false, idle: true, chosen: nil, among: stops), "not asked: the main display, as before (\(made))")
+    check(!D.startsOnVirtual(asked: true, idle: false, chosen: nil, among: stops), "something streams (another device's): joined, moved nowhere (\(made))")
+    check(!D.startsOnVirtual(asked: true, idle: true, chosen: stops[1].uuid, among: stops), "another screen chosen, its 30 s not over: that screen (\(made))")
+    check(!D.startsOnVirtual(asked: true, idle: true, chosen: stops[0].uuid, among: stops), "the main display chosen by a step: that too (\(made))")
+}
+check(!D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: c), "its switch off, or a Mac that cannot make it: the main display")
+check(!D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: D.candidates([vd], main: 66, virtualDesktop: true)),
+      "a Mac with no screen: one stop, nothing to start on")
+check(!D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: []), "no stop at all: none")
+// A quick launch asks for it outright (2026-12-27).
+check(D.startOutright == 2 && D.startOffered(host: D.startOutright), "said as 2 in the hello, which a host from before reads as the switch")
+for stops in [withVD, madeVD] {
+    check(stops.allSatisfy { D.startsOnVirtual(asked: true, idle: true, chosen: $0.uuid, among: stops, outright: true) }
+          && D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: stops, outright: true), "outright: there whatever stop still stands")
+    check(!D.startsOnVirtual(asked: true, idle: false, chosen: nil, among: stops, outright: true) && !D.startsOnVirtual(asked: false, idle: true, chosen: nil, among: stops, outright: true),
+          "never over a stream, nor unasked")
+}
+check(!D.startsOnVirtual(asked: true, idle: true, chosen: nil, among: c, outright: true), "outright, and none to start on")
+
+// MARK: The Virtual Desktop by name (Noah, 2026-12-27: a widget's Virtual "only works from Desktop 2")
+
+check(D.byNameGeneration == 1, "a host says it takes it")
+eq(D.ask(Data()), .next, "nothing in it: the button's next stop, as every device has sent it")
+eq(D.ask(D.virtualDesktopAsk), .virtualDesktop, "the Virtual Desktop's")
+eq(String(decoding: D.virtualDesktopAsk, as: UTF8.self), #"{"stop":"virtual"}"#, "as the wire has it")
+eq(D.ask(Data(#"{"stop":"virtual","later":1}"#.utf8)), .virtualDesktop, "with a later key")
+for odd in [#"{"stop":"main"}"#, #"{"stop":2}"#, #"{"number":2}"#, "{}", "x", #"{"stop":"virtual"}"# + String(repeating: " ", count: 300)] {
+    eq(D.ask(Data(odd.utf8)), .unknown, "\(odd.prefix(24)): nothing is done, never a step")
+}
+for stops in [withVD, madeVD] {
+    let n = D.virtualNumber(in: stops)!
+    check(n == stops.count, "the last stop")
+    for (i, s) in stops.enumerated() where i + 1 != n {
+        eq(D.toVirtual(desktop: true, streaming: s.id, among: stops), .goes, "from display \(i + 1), next in line or not")
+    }
+    eq(D.toVirtual(desktop: false, streaming: stops[0].id, among: stops), .goes, "from a window, or from nothing")
+    eq(D.toVirtual(desktop: false, streaming: stops[n - 1].id, among: stops), .goes, "from a window, the Desktop left on it")
+    eq(D.toVirtual(desktop: true, streaming: nil, among: stops), .goes, "from a display that is no stop any more")
+}
+eq(D.toVirtual(desktop: true, streaming: madeVD.last!.id, among: madeVD), .stays, "it shows: nothing, and no step to another")
+eq(D.toVirtual(desktop: true, streaming: 1, among: c), .stays, "none to go to, the Desktop shows: nothing")
+eq(D.toVirtual(desktop: false, streaming: 1, among: c), .desktop, "none to go to, from a window: the Desktop")
+check(D.askWaits >= 3 && D.askWaits <= 10, "it waits for a display being made, not for ever")
+eq(D.resolve(chosen: D.virtualDesktopChoice, among: withVD, mainOnly: true)?.id, 1, "locked: started on it, the main display shows until the unlock")
+// The stop the list names: while nothing streams, the one the Desktop starts on.
+eq(D.listed(streaming: 1, idle: true, chosen: D.virtualDesktopChoice, among: withVD, mainOnly: false), withVD.count, "starting on it, not made yet: the list says it already")
+eq(D.listed(streaming: 1, idle: false, chosen: D.virtualDesktopChoice, among: withVD, mainOnly: false), 1, "the main display streams meanwhile (a step): the main display")
+eq(D.listed(streaming: 66, idle: false, chosen: D.virtualDesktopChoice, among: madeVD, mainOnly: false), 4, "made and streaming: the Virtual Desktop")
+eq(D.listed(streaming: 1, idle: true, chosen: nil, among: withVD, mainOnly: false), 1, "nothing chosen: the main display")
+eq(D.listed(streaming: 1, idle: true, chosen: D.virtualDesktopChoice, among: withVD, mainOnly: true), 1, "locked: the main display")
+eq(D.listed(streaming: 1, idle: true, chosen: D.virtualDesktopChoice, among: c, mainOnly: false), 1, "it cannot be made: the main display")
+check(D.listed(streaming: nil, idle: true, chosen: nil, among: [], mainOnly: false) == nil, "no stop: none")
+// The order of the button's stops.
+check(D.virtualFirst(on: true, host: 1, virtual: 3) && !D.virtualFirst(on: false, host: 1, virtual: 3)
+      && !D.virtualFirst(on: true, host: nil, virtual: 3) && !D.virtualFirst(on: true, host: 1, virtual: nil),
+      "counted from it: the switch on, a Mac that takes it, and the Virtual Desktop among the stops")
+check((1...4).map { D.place($0, of: 4, virtual: 4, virtualFirst: true) } == [2, 3, 4, 1], "on: it first, then the Mac's displays in their order")
+check((1...4).map { D.place($0, of: 4, virtual: 4, virtualFirst: false) } == [1, 2, 3, 4], "off: the order as before")
+check((1...3).map { D.place($0, of: 3, virtual: nil, virtualFirst: true) } == [1, 2, 3], "no Virtual Desktop: as before")
+check(D.place(5, of: 4, virtual: 4, virtualFirst: true) == 5 && D.place(1, of: 4, virtual: 9, virtualFirst: true) == 1
+      && D.place(1, of: 0, virtual: 1, virtualFirst: true) == 1, "numbers past the count: as they are, no trap")
+let vdNames = ["Built-in Retina Display", "DELL U2723QE", "Virtual Desktop"]
+func first(_ n: Int, streams: Bool = true, names: [String]? = vdNames) -> D.Button {
+    D.button(displays: 3, current: n, names: names, desktopStreams: streams, virtual: 3, virtualFirst: true)
+}
+check(first(3).dots == 3 && first(3).lit == 1 && first(3).label == "Virtual" && first(3).symbol == "rectangle.dashed"
+      && first(3).accessibilityValue == "Virtual Desktop, 1 of 3", "on it: the first dot, VoiceOver's 1 of 3")
+check(first(1).lit == 2 && first(1).label == "Desktop 1" && first(1).symbol == "desktopcomputer"
+      && first(1).accessibilityValue == "Display 1, Built-in Retina Display, 2 of 3", "a tap on: Desktop 1, the second dot")
+check(first(2).lit == 3 && first(2).label == "Desktop 2" && first(2).accessibilityValue == "Display 2, DELL U2723QE, 3 of 3", "and Desktop 2, the last dot")
+eq(first(1, names: nil).accessibilityValue, "Display 1, 2 of 3", "without names: its number and its place")
+check(first(3, streams: false).dots == 0 && first(3, streams: false).lit == 0, "a window streaming: no dots, as before")
+let sevenFirst = (1...7).map { D.button(displays: 7, current: $0, names: nil, desktopStreams: true, virtual: 7, virtualFirst: true).counter }
+check(sevenFirst == ["2/7", "3/7", "4/7", "5/7", "6/7", "7/7", "1/7"], "seven stops: 1/7 on it: \(sevenFirst)")
+eq(D.button(displays: 3, current: 2, names: vdNames, desktopStreams: true, virtual: 3, virtualFirst: false),
+   D.button(displays: 3, current: 2, names: vdNames, desktopStreams: true, virtual: 3), "off: today's button")
+// A tap steps to the next place on the button, whatever the switch: the Mac's cycle (kind 47) is the same circle.
+for count in 2...9 {
+    for on in [false, true] {
+        for n in 1...count {
+            guard let hold = D.stepHold(desktopStreams: true, displays: count, current: n, names: nil, virtual: count) else {
+                check(false, "a tap steps with \(count) stops"); continue
+            }
+            let here = D.place(n, of: count, virtual: count, virtualFirst: on), next = D.place(hold.expected, of: count, virtual: count, virtualFirst: on)
+            if next != here % count + 1 { check(false, "\(count) stops, first \(on): a tap from place \(here) goes to \(next)") }
+        }
+        let places = (1...count).map { D.place($0, of: count, virtual: count, virtualFirst: on) }
+        if Set(places) != Set(1...count) { check(false, "\(count) stops: every place once: \(places)") }
+    }
+}
+
 // MARK: The pointer after a step
 
 eq(D.pointerTarget(pointer: CGPoint(x: 100, y: 100), on: right.frame), CGPoint(x: 1920, y: -1080),
@@ -455,6 +640,53 @@ for _ in 0..<20_000 {
     }
 }
 check(failures == buttonsBefore, "20,000 random buttons and rates: P6 and P7 held")
+
+// The Virtual Desktop among random arrangements: the screens' stops as without it, then it, last; its number the count.
+let vdBefore = failures
+for i in 0..<2_000 {
+    var ds: [D.Display] = []
+    for j in 0..<Int.random(in: 0...5) {
+        ds.append(display(UInt32(10 + j), "U\(j)", x: Double(Int.random(in: -4...4)) * 1600, y: Double(Int.random(in: -1...1)) * 1000,
+                          role: [D.Role.screen, .screen, .screen, .stage, .standIn][Int.random(in: 0...4)], online: Int.random(in: 0...6) > 0))
+    }
+    if i % 2 == 0 { ds.append(display(66, "VD", x: 9000, role: .sillDesktop, online: i % 4 == 0)) }
+    let main = ds.randomElement()?.id
+    let plain = D.candidates(ds, main: main), with = D.candidates(ds, main: main, virtualDesktop: true)
+    let last = with.last
+    let madeOnline = ds.contains { $0.role == .sillDesktop && $0.online }
+    if Array(with.dropLast()) != plain || last?.role != .sillDesktop || last?.uuid != D.virtualDesktopChoice || last?.id != (madeOnline ? 66 : 0)
+        || D.virtualNumber(in: with) != (with.count > 1 ? with.count : nil) || D.virtualNumber(in: plain) != nil {
+        check(false, "random arrangement \(i): \(plain.map(\.id)) then \(with.map(\.id))")
+    }
+}
+check(failures == vdBefore, "2,000 random arrangements: the Virtual Desktop the last stop, after the same screens, its number the count")
+
+// A device's own step kept on its button (StepHold): the stop the tap asked for, until the Mac's list shows it.
+do {
+    let names = ["LEN", "DELL", "Virtual Desktop"]
+    let h = D.stepHold(desktopStreams: true, displays: 3, current: 2, names: names, virtual: 3)
+    check(h == D.StepHold(displays: 3, expected: 3, names: names, virtual: 3), "a tap on 2 of 3 keeps 3, with the stops as they were")
+    if let h {
+        let face = D.button(displays: h.displays, current: h.expected, names: h.names, desktopStreams: true, virtual: h.virtual)
+        check(face.label == D.virtualLabel && face.symbol == D.virtualSymbol && face.lit == 3 && face.dots == 3, "the kept step's button: Virtual, its dot lit")
+        check(D.holds(h, current: 1, elapsed: 0.4), "kept while the Mac's list says Desktop 1 (the Virtual Desktop is being made)")
+        check(D.holds(h, current: 2, elapsed: 0.4), "kept while the Mac's list still says the stop left")
+        check(D.holds(h, current: nil, elapsed: 0.4), "kept while the Mac's list names no stop")
+        check(!D.holds(h, current: 3, elapsed: 0.4), "let go once the Mac's list shows the stop asked for")
+        check(D.holds(h, current: 1, elapsed: D.stepHoldSeconds - 0.01), "kept to just short of the time")
+        check(!D.holds(h, current: 1, elapsed: D.stepHoldSeconds), "let go when the time is up: the Mac's list again")
+        check(!D.holds(h, current: 1, elapsed: -1), "a clock set back lets go")
+        let again = D.stepHold(desktopStreams: true, displays: h.displays, current: h.expected, names: h.names, virtual: h.virtual)
+        check(again?.expected == 1, "a second tap goes on from the kept stop: the first after the last")
+    }
+    check(D.stepHold(desktopStreams: true, displays: 2, current: 1, names: nil, virtual: nil)?.expected == 2, "1 of 2 keeps 2")
+    check(D.stepHold(desktopStreams: true, displays: 2, current: 2, names: nil, virtual: nil)?.expected == 1, "2 of 2 keeps 1")
+    check(D.stepHold(desktopStreams: false, displays: 3, current: 1, names: nil, virtual: 3) == nil, "a window streaming: the tap picks the Desktop, nothing kept")
+    check(D.stepHold(desktopStreams: true, displays: 1, current: 1, names: nil, virtual: nil) == nil, "one stop: nothing kept")
+    check(D.stepHold(desktopStreams: true, displays: nil, current: nil, names: nil, virtual: nil) == nil, "a Mac before the stops: nothing kept")
+    check(D.stepHold(desktopStreams: true, displays: 3, current: nil, names: nil, virtual: 3) == nil, "no stop known: nothing kept")
+    check(D.stepHoldSeconds >= 2 && D.stepHoldSeconds <= 5, "the time covers making a display (about a second) and stays short")
+}
 
 print("\(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

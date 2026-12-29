@@ -40,6 +40,15 @@ struct CodeScanner: View {
     /// Whether this device can scan at all; false in the simulator.
     static var isSupported: Bool { DataScannerViewController.isSupported }
 
+    /// Live scanners on screen now: Share Camera pauses while one shows (CameraPolicy's `scanner`), and
+    /// `liveChanged` says when the count changes. Main thread.
+    static private(set) var live = 0
+    static let liveChanged = Notification.Name("SillCodeScannerLiveChanged")
+    fileprivate static func scannerShown(_ shown: Bool) {
+        live = max(0, live + (shown ? 1 : -1))
+        NotificationCenter.default.post(name: liveChanged, object: nil)
+    }
+
     /// The camera as it stands: refused (or restricted) means the typed path and a way to Settings.
     static var cameraDenied: Bool {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -86,10 +95,10 @@ struct CodeScanner: View {
                 }
             }
             .accessibilityElement(children: denied ? .contain : .ignore)
-            .accessibilityLabel(denied ? "" : mac.map(DiscoveryPolicy.HomeCopy.viewfinderLabel) ?? "Camera. Point it at the code on your Mac.")
+            .accessibilityLabel(denied ? "" : mac.map(DiscoveryPolicy.HomeCopy.viewfinderLabel) ?? String(localized: "Camera. Point it at the code on your Mac."))
             if !denied {
-                Text(notSill ? "That’s not a Sill code." : retryNeedsTap ? "Tap the code to try again."
-                     : mac.map(DiscoveryPolicy.HomeCopy.viewfinderCaption) ?? "Point at the code on your Mac")
+                Text(notSill ? String(localized: "That’s not a Sill code.") : retryNeedsTap ? String(localized: "Tap the code to try again.")
+                     : mac.map(DiscoveryPolicy.HomeCopy.viewfinderCaption) ?? String(localized: "Point at the code on your Mac"))
                     .font(.system(size: 13))
                     .foregroundStyle(notSill ? Color.orange : Palette.muted)
                     .accessibilityHidden(!notSill && !retryNeedsTap)
@@ -114,7 +123,7 @@ struct CodeScanner: View {
         } else if !notSill {
             notSill = true
             notSillToken += 1
-            AccessibilityNotification.Announcement("That’s not a Sill code.").post()
+            AccessibilityNotification.Announcement(String(localized: "That’s not a Sill code.")).post()
         }
     }
 
@@ -151,6 +160,7 @@ private struct ScannerRepresentable: UIViewControllerRepresentable {
                                                 recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: false,
                                                 isPinchToZoomEnabled: true, isGuidanceEnabled: false, isHighlightingEnabled: true)
         scanner.delegate = context.coordinator
+        CodeScanner.scannerShown(true)
         return scanner
     }
 
@@ -161,6 +171,7 @@ private struct ScannerRepresentable: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
         scanner.stopScanning()
+        CodeScanner.scannerShown(false)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onPayload: onPayload) }

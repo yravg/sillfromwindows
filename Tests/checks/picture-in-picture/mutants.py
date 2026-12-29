@@ -1,4 +1,4 @@
-"""Mutants of PictureInPicturePolicy.swift (iOSClient, issue #291): each changes it in one place and must
+"""Mutants of PictureInPicturePolicy.swift (iOSClient, issues #291 and #379): each changes it in one place and must
 make the check (main.swift) fail. usage: mutants.py"""
 import os, subprocess, sys
 SP = os.path.dirname(os.path.abspath(__file__))
@@ -10,6 +10,7 @@ orig = open(SRC).read()
 Q = "s.switchOn && s.supported && s.connected && s.streaming && s.pictureCame && !s.covered"
 TIE = "if (w.lastUsedAt ?? -.infinity) > (b.lastUsedAt ?? -.infinity) { best = w }"
 STOPS = "case .sessionEnded, .backInFront, .deviceLocked: return pip.active"
+ENDS = "old.active && !new.active && !appForeground"
 MUTANTS = [
     # The constants.
     ("M1 on by default", "static let defaultOn = false", "static let defaultOn = true"),
@@ -37,6 +38,7 @@ MUTANTS = [
     ("M17 watched while paused", "sceneForegroundActive || (pip.active && !pip.paused)", "sceneForegroundActive || pip.active"),
     ("M18 heard with this window's scene away", "(appForeground && sceneForeground) || (pip.active && !pip.paused)",
         "appForeground || (pip.active && !pip.paused)"),
+    ("M18b silent in a call with Sill away", " || (pip.active && !pip.paused) || inCall\n", " || (pip.active && !pip.paused)\n"),
     ("M19 heard while paused", "(appForeground && sceneForeground) || (pip.active && !pip.paused)",
         "(appForeground && sceneForeground) || pip.active"),
     ("M20 not running while paused", "static func running(appForeground: Bool, pip: State) -> Bool { appForeground || pip.active }",
@@ -67,11 +69,18 @@ MUTANTS = [
     ("M38 a look before the limit owes none", "return Effects(lookAt: pausedAt + PictureInPicturePolicy.pausedLimit)", "return .none"),
     ("M39 every ending stops it", "Effects(stop: PictureInPicturePolicy.stops(ending, pip: state))", "Effects(stop: true)"),
     ("M42 a start tells AVKit nothing", "return Effects(invalidate: true)", "return .none"),
+    # Ended with Sill in the background (#379).
+    ("M43 the session ends with Sill in front", ENDS, "old.active && !new.active"),
+    ("M44 the session never ends with it", ENDS, "false"),
+    ("M45 a stay in the background without it ends the session", ENDS, "!new.active && !appForeground"),
+    ("M46 a pause with Sill away ends the session", ENDS, "old.active && !(new.active && !new.paused) && !appForeground"),
+    ("M47 the session ends while it still shows", ENDS, "old.active && !appForeground"),
+    ("M48 ended in the background, no second look", "static let endSettle: Double = 0.5", "static let endSettle: Double = 0"),
     ("M40 a second willStart starts it afresh", "guard !state.active else { return .none }\n            state = State(active: true, paused: false)",
         "state = State(active: true, paused: false)"),
     # The words.
-    ("M41 the footnote without iOS's own switch",
-        "\"iOS starts it only while its own Start PiP Automatically setting is on.\"", "\"\""),
+    ("M41 the footnote without iOS's own switch", " \\(system) starts it only while its own Start PiP Automatically setting is on.", ""),
+    ("M41b before 2026-12-26: iOS said on an iPad", "\\(system) starts", "iOS starts"),
 ]
 # The check must pass on the rule as it is first: a check that fails anyway catches every mutant for nothing.
 base = os.path.join(OUT, "unmutated")

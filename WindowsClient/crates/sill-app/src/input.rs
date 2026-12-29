@@ -9,7 +9,7 @@
 //! as a key or as text follows iOSClient's `KeyTyping` (TextComposition.swift): while the Mac says
 //! it repeats a held key (`WindowList.keyRepeat`, `AppModel::stream.mac_key_repeat`) the characters
 //! go as keys, so the Mac's layout, dead keys and repeat apply; otherwise they go as `text`, and a
-//! shortcut (Ctrl or Alt held) always goes as keys. Return, Tab, Backspace, the arrows, F-keys and
+//! shortcut (Command, Ctrl or Alt held) always goes as keys. Return, Tab, Backspace, the arrows, F-keys and
 //! the rest always go as keys. Everything held is released by [`InputState::release_all`].
 use std::collections::BTreeSet;
 
@@ -252,7 +252,7 @@ impl InputState {
 
     pub fn process(&mut self, f: &Frame) -> Vec<InputEvent> {
         let mut out = Vec::new();
-        let swap = f.cfg.windows_key_is_command;
+        let swap = crate::ON_MAC || f.cfg.windows_key_is_command;
         // Characters a key press just sent as a key must not arrive again as text this frame.
         let mut text_skip = false;
 
@@ -338,8 +338,8 @@ impl InputState {
                     );
                     let flags = self.mods.current().flags();
                     if *pressed {
-                        let altgr = modifiers.ctrl && modifiers.alt;
-                        let shortcut = modifiers.ctrl || modifiers.alt;
+                        let altgr = !crate::ON_MAC && modifiers.ctrl && modifiers.alt;
+                        let shortcut = modifiers.ctrl || modifiers.mac_cmd || modifiers.alt;
                         let as_key = if keymap::is_character_usage(u) {
                             !altgr && (f.cfg.key_repeat || shortcut)
                         } else {
@@ -535,7 +535,8 @@ mod tests {
 
     fn ctrl() -> Modifiers {
         Modifiers {
-            ctrl: true,
+            ctrl: !crate::ON_MAC,
+            mac_cmd: crate::ON_MAC,
             command: true,
             ..Default::default()
         }
@@ -789,6 +790,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ctrl_s_goes_as_command_s_in_text_mode_and_swapped_it_is_control() {
         let mut s = InputState::default();
@@ -809,6 +811,24 @@ mod tests {
             down: true,
             modifiers: MOD_CONTROL
         }));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_shortcuts_keep_command_and_control_distinct() {
+        for (mods, expected) in [
+            (Modifiers::MAC_CMD, MOD_COMMAND),
+            (Modifiers::CTRL, MOD_CONTROL),
+        ] {
+            let events = [key(Key::S, true, mods), Event::Text("s".into())];
+            let out = InputState::default().process(&frame(&events, mods, false));
+            assert!(out.contains(&InputEvent::Key {
+                hid_usage: 0x16,
+                down: true,
+                modifiers: expected,
+            }));
+            assert!(!out.iter().any(|e| matches!(e, InputEvent::Text { .. })));
+        }
     }
 
     #[test]
@@ -833,6 +853,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn altgr_characters_are_text_not_command_option_keys() {
         let mut s = InputState::default();

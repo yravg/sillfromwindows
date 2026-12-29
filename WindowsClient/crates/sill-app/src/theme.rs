@@ -173,7 +173,7 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 /// Segoe UI as the UI face, as the iPad uses SF Pro; the Mac's key symbols and arrows from Segoe UI
-/// Symbol. Read at run time and never shipped. Linux falls back to DejaVu, as before.
+/// Symbol. macOS uses Apple Symbols and Linux uses DejaVu. Read at run time and never shipped.
 fn add_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut add = |name: &str, path: &str, family: egui::FontFamily, front: bool| {
@@ -204,31 +204,16 @@ fn add_fonts(ctx: &egui::Context) {
             egui::FontFamily::Monospace,
             true,
         );
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-            fonts.font_data.insert(
-                "symbols".into(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("symbols".into());
-            }
-        }
-    } else if let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
-        fonts.font_data.insert(
-            "symbols".into(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("symbols".into());
-        }
+    }
+    let symbols = if cfg!(windows) {
+        r"C:\Windows\Fonts\seguisym.ttf"
+    } else if crate::ON_MAC {
+        "/System/Library/Fonts/Apple Symbols.ttf"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    };
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        add("symbols", symbols, family, false);
     }
     ctx.set_fonts(fonts);
 }

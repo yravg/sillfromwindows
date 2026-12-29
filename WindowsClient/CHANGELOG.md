@@ -1,6 +1,9 @@
 # Changelog: Sill for Windows
 
 ## Unreleased
+- Sill Viewer on macOS uses the same pairing, streaming and input code as the Windows viewer.
+  It adds native modifier mapping, Core Audio output, FFmpeg dylib loading and an app bundle.
+- Synced upstream Sill `main` at `4bb0e6e5`.
 - Input: a mouse-wheel notch now eases out over a few frames inside a scroll gesture (began, deltas,
   ended) instead of one jump, as jericho0521's Windows client does (Saffsanity/sill PR #207,
   WheelGlide.cs; idea and constants credited in `input.rs`). Not yet tried against a live Mac.

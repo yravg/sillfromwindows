@@ -111,8 +111,8 @@ pub fn is_character_usage(u: u16) -> bool {
     matches!(u, 0x04..=0x27 | 0x2C..=0x31 | 0x33..=0x38)
 }
 
-/// The modifier keys this PC holds. `win` is the Windows key; egui does not report it (it has no
-/// such modifier), so the app feeds `false` until a platform hook supplies it.
+/// The modifier keys the viewer holds. Egui reports Command on macOS,
+/// but does not expose the Windows key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PcMods {
     pub ctrl: bool,
@@ -127,7 +127,7 @@ impl PcMods {
             ctrl: m.ctrl,
             shift: m.shift,
             alt: m.alt,
-            win: false,
+            win: m.mac_cmd,
         }
     }
 }

@@ -8,7 +8,12 @@ use crate::model::{AppModel, Command};
 
 pub fn start(case: &str) -> Handles {
     let mut model = AppModel {
-        device_name: "SAMPLE-PC (Windows)".into(),
+        device_name: if crate::ON_MAC {
+            "Sample Mac (macOS)"
+        } else {
+            "SAMPLE-PC (Windows)"
+        }
+        .into(),
         ..Default::default()
     };
     let video = crate::model::VideoSlot::default();

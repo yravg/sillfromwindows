@@ -47,13 +47,13 @@ pub fn outcome(goodbye: Option<&Goodbye>, mac: &str, saved: bool) -> Outcome {
     };
     match g.reason.as_str() {
         Goodbye::QUIT => o(
-            format!("{mac} quit Sill. This PC reconnects when it’s back."),
+            format!("{mac} quit Sill. This device reconnects when it’s back."),
             true,
             saved,
             false,
         ),
         Goodbye::REMOVED => o(
-            format!("{mac} removed this PC. To use it again, pair it again."),
+            format!("{mac} removed this device. To use it again, pair it again."),
             false,
             false,
             false,
@@ -79,13 +79,13 @@ pub fn outcome(goodbye: Option<&Goodbye>, mac: &str, saved: bool) -> Outcome {
             false,
         ),
         Goodbye::PAIRING_REQUIRED => o(
-            format!("{mac} now asks devices to pair. Select it to pair this PC."),
+            format!("{mac} now asks devices to pair. Select it to pair this device."),
             false,
             false,
             false,
         ),
         Goodbye::UPDATE => {
-            let mut own = format!("Update Sill on this PC to keep using {mac}.");
+            let mut own = format!("Update Sill on this device to keep using {mac}.");
             if let Some(v) = g.minimum_version.as_deref().and_then(SillVersion::parse) {
                 let parts: Vec<String> = v.components().iter().map(|c| c.to_string()).collect();
                 own.push_str(&format!(" It needs version {} or later.", parts.join(".")));
@@ -124,7 +124,7 @@ pub fn outcome_for_close(
 ) -> Outcome {
     if let (CloseReason::Eof { served: false }, None) = (reason, goodbye) {
         return Outcome {
-            text: format!("{mac} didn’t accept this PC. To use it again, pair it again."),
+            text: format!("{mac} didn’t accept this device. To use it again, pair it again."),
             reconnect: false,
             remote_allowed: false,
             notice: false,
@@ -137,7 +137,7 @@ pub fn outcome_for_close(
 pub fn dial_failure(e: &DialError, mac: &str) -> String {
     match e {
         DialError::PinMismatch => {
-            format!("{mac} has a new key since this PC paired. Pair it again.")
+            format!("{mac} has a new key since this device paired. Pair it again.")
         }
         _ => format!("{mac} didn’t answer."),
     }
@@ -166,7 +166,9 @@ pub fn pair_failure(e: &PairError, mac: &str) -> String {
             format!("Couldn’t reach {mac}. Check the address, and that Sill is open on the Mac.")
         }
         PairError::Dial(DialError::PinMismatch) => {
-            format!("{mac} answered with another key than the one this PC saw. Nothing was paired.")
+            format!(
+                "{mac} answered with another key than the one this device saw. Nothing was paired."
+            )
         }
         other => other.to_string(),
     }
@@ -273,7 +275,7 @@ mod tests {
         let q = outcome(Some(&g("quit")), "Studio", true);
         assert_eq!(
             q.text,
-            "Studio quit Sill. This PC reconnects when it’s back."
+            "Studio quit Sill. This device reconnects when it’s back."
         );
         assert!(q.reconnect && q.remote_allowed && !q.notice);
         let r = outcome(Some(&g("removed")), "Studio", true);
@@ -316,7 +318,7 @@ mod tests {
         v.minimum_version = Some("1.2".into());
         assert_eq!(
             outcome(Some(&v), "Studio", true).text,
-            "Update Sill on this PC to keep using Studio. It needs version 1.2 or later."
+            "Update Sill on this device to keep using Studio. It needs version 1.2 or later."
         );
         let mut x = g("mystery");
         x.reconnect = Some(true);

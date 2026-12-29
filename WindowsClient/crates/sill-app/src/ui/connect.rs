@@ -134,13 +134,17 @@ impl ConnectUi {
         if c.public_network {
             problem_line(
                 ui,
-                "Windows is treating this network as public, so Sill can’t find your Mac. Set it to Private in Settings › Network & internet.",
+                if crate::ON_MAC {
+                    "Allow Sill Viewer in System Settings › Privacy & Security › Local Network, then try again."
+                } else {
+                    "Windows is treating this network as public, so Sill can’t find your Mac. Set it to Private in Settings › Network & internet."
+                },
             );
         }
         if c.nothing_found && c.rows.is_empty() {
             ui.add(egui::Label::new(
                 RichText::new(
-                    "Your Mac has to be on the same network as this PC, with Sill open. If it isn’t, use Add a Mac… with an address from your VPN, such as Tailscale.",
+                    "The Mac you want to use needs to be on the same network, with Sill open. If it isn’t, use Add a Mac… with an address from your VPN, such as Tailscale.",
                 )
                 .size(SIZE_BODY)
                 .color(theme::MUTED),

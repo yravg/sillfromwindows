@@ -463,10 +463,22 @@ struct Controller {
     quitting: bool,
 }
 
-/// "‹computer name› (Windows)" (plan D8).
+/// Identify the viewer in the host’s Devices list (plan D8).
 pub fn device_name() -> String {
+    #[cfg(target_os = "macos")]
+    let mut name = std::process::Command::new("/bin/hostname")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    #[cfg(not(target_os = "macos"))]
     let mut name = None;
     for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if name.is_some() {
+            break;
+        }
         if let Ok(v) = std::env::var(var) {
             if !v.trim().is_empty() {
                 name = Some(v.trim().to_string());
@@ -481,8 +493,13 @@ pub fn device_name() -> String {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| "PC".into());
-    format!("{name} (Windows)")
+        .unwrap_or_else(|| if crate::model::ON_MAC { "Mac" } else { "PC" }.into());
+    let platform = if crate::model::ON_MAC {
+        "macOS"
+    } else {
+        "Windows"
+    };
+    format!("{name} ({platform})")
 }
 
 impl Controller {
@@ -813,7 +830,7 @@ impl Controller {
         }
         if self.identity.is_none() {
             self.set_status(Some(
-                "Sill couldn’t open this PC’s key. Nothing was connected.".into(),
+                "Sill couldn’t open this device’s key. Nothing was connected.".into(),
             ));
         }
         self.identity.clone()

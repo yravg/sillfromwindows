@@ -11,5 +11,5 @@ libloading.workspace = true
 
 # Sound out on Windows (WASAPI). On Linux this machine has no ALSA headers; playout's logic is
 # tested without a device there.
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal.workspace = true

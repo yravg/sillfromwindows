@@ -25,7 +25,10 @@ class FakeTime:
     def time():
         return 1700000000.5
 
-ns = {"json": json, "struct": struct, "time": FakeTime}
+# Scripts/sillclient.py sets these defaults when parsing the command line. The
+# isolated viewport builder needs them without running the network client.
+ns = {"json": json, "struct": struct, "time": FakeTime,
+      "panel": (1117.0, 642.0), "room": None, "screen": None}
 exec("\n".join(chunks), ns)
 missing = (WANT_FUNCS | WANT_ASSIGNS) - set(ns)
 if missing:

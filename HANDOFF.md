@@ -1,8 +1,20 @@
 # Handoff: Sill for Windows
 
-Last updated: 2026-11-21. This file is the current state for whoever picks the work up next; the
+Last updated: 2026-12-29. This file is the current state for whoever picks the work up next; the
 durable rules are in [`AGENTS.md`](AGENTS.md), and the plan is
 [`docs/windows-client-plan.md`](docs/windows-client-plan.md).
+
+## macOS viewer
+
+The `macos-viewer` branch merges upstream `4bb0e6e5` into fork `6721ab4`. The same Rust viewer
+now runs on macOS. See [build and pairing instructions](WindowsClient/README.md).
+The host still uses wire generation 1 and the existing pairing flow. Upstream PRs #66 and #128
+propose separate Swift viewers. This port uses the fork's existing single-window viewer.
+
+On Apple silicon, the release build, formatting, Clippy and workspace tests passed with FFmpeg
+8.1.4. The viewer rendered a sample desktop with Settings open. The 30 synthetic HEVC frames
+matched the reference decoder. The two tests requiring a local recording skipped that fixture.
+Live pairing and control between two Macs still need a hardware check.
 
 ## The repository in one paragraph
 
@@ -15,7 +27,7 @@ folders and the credit/agent docs, so syncing upstream is a normal merge.
 
 - Fork: https://github.com/yravg/sillfromwindows
 - Upstream: https://github.com/Saffsanity/sill
-- Upstream base at the last sync: `c33d105` (2026-11-20, Sill 0.6.3)
+- Upstream base at the last sync: `4bb0e6e5` (2026-12-29)
 - Last feature commit at the time of writing: `bc1bd5e` (the commit that adds this file comes after)
 - Branch: `main`; `upstream` remote is set to the GitHub URL.
 

@@ -1,6 +1,7 @@
 //! OWNER: worker C1. Identity, saved Macs and preferences on disk.
 //!
-//! One folder per user: `%APPDATA%\Sill` on Windows, `~/.config/sill` on Linux, or `SILL_HOME`
+//! One folder per user: `%APPDATA%\Sill` on Windows,
+//! `~/Library/Application Support/Sill Viewer` on macOS, `~/.config/sill` on Linux, or `SILL_HOME`
 //! (tests). Files: `identity.key` (the device's P-256 key as PKCS#8; wrapped with DPAPI on
 //! Windows, a 0600 file elsewhere), `macs.json` (sill-net `SavedMac`s, the Mac's own JSON names),
 //! `prefs.json` (this PC's preferences). Every write goes to a temporary file and is renamed, so a
@@ -27,9 +28,19 @@ impl Store {
         let dir = match std::env::var_os("SILL_HOME") {
             Some(d) if !d.is_empty() => PathBuf::from(d),
             _ => {
-                let base = dirs::config_dir()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user folder"))?;
-                base.join(if cfg!(windows) { "Sill" } else { "sill" })
+                let base = if crate::model::ON_MAC {
+                    dirs::data_dir()
+                } else {
+                    dirs::config_dir()
+                }
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user folder"))?;
+                base.join(if crate::model::ON_MAC {
+                    "Sill Viewer"
+                } else if cfg!(windows) {
+                    "Sill"
+                } else {
+                    "sill"
+                })
             }
         };
         Store::at(dir)

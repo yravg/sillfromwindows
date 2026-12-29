@@ -50,6 +50,7 @@ Rules found in the steps that hold for all work (each where it is written):
 
 Every file and folder, what it holds and what checks it: docs/LAYOUT.md (this section until
 2026-11-18). The code: `Sources/StreamProtocol/` (the wire, shared by both sides),
+`Sources/SillAudio/` (the sound's encoder, decoder, packetizer and playout, linked by both sides),
 `Sources/SillHost/` (the host, `SillHostCore`), `Sources/SillMenuBar/` (Sill.app),
 `Sources/SillHostCLI/` (the CLI, `SillHost`) and `iOSClient/` (Sill for iPhone and iPad; a new file
 needs its four pbxproj entries by hand). Where the rest is written:
@@ -116,5 +117,7 @@ docs/COMPATIBILITY.md (this section until 2026-11-18). In short:
   first in what he wanted worked on; docs/audio-plan.md, docs/BRIEF.md), and in, as a beta, since
   2026-10-20 (Noah, about PR #94: "merge as beta support"): Send Audio, off by default. Since
   2026-10-27 (Noah: "Sound should be a toggle in the settings menu") the Mac's menu and Settings and
-  a device's Settings panel set it for every device, and each device's Mute is its own; no Sound
-  button in the bar.
+  a device's Settings panel set it for every device, and each device's Mute is its own. Since 2026-12-27
+  (Noah: "For the sound key, your pick of C. I think we should go with C.") the key row has a Sound key
+  beside Mic and Camera: a tap mutes that device, press and hold sets Send Audio for every device; still
+  none in the bar with Apps and Settings.

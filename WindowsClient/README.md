@@ -1,16 +1,40 @@
-# Sill for Windows
+# Sill Viewer for Windows and macOS
 
 > A fork of [Sill](https://github.com/Saffsanity/sill), which is the work of
-> [Noah Saffer (@Saffsanity)](https://github.com/Saffsanity) and the Sill contributors. Everything
-> outside `WindowsClient/` in this repository is theirs; this folder is the Windows client the fork
-> adds. Agents and maintainers: read [`../AGENTS.md`](../AGENTS.md) and
+> [Noah Saffer (@Saffsanity)](https://github.com/Saffsanity) and the Sill contributors. The fork adds the viewer in `WindowsClient/` and its build scripts. Agents and maintainers: read [`../AGENTS.md`](../AGENTS.md) and
 > [`../HANDOFF.md`](../HANDOFF.md) first.
 
 A viewer for Sill for Mac on Windows 10 and 11: pair once with the Mac's code, then stream one of its
 windows, or the Desktop, and use it with this PC's mouse and keyboard, at home or through
 Tailscale or a VPN. The plan, decisions and tickets are in `../docs/windows-client-plan.md`.
 
-## Use it
+## Use one Mac from another
+
+On the viewing Mac (macOS 14 or later), install Rust and FFmpeg 8 with Homebrew. From the
+repository root, build and launch the viewer:
+
+```sh
+brew install rust ffmpeg@8
+./script/build_and_run.sh
+```
+
+The script builds and ad-hoc signs `WindowsClient/target/Sill Viewer.app`. Use `--build` to
+package it without opening it. Keep FFmpeg 8 installed for video and audio. The viewer searches
+Homebrew's Apple silicon and Intel paths, or a directory set in `SILL_FFMPEG_DIR`.
+
+1. On the other Mac, run [Sill for Mac](https://getsill.app/download) and grant Screen Recording
+   and Accessibility. Put both Macs on the same network.
+2. Allow local network access for Sill Viewer if prompted. Select the host in the viewer or use
+   **Add a Mac…** to enter its address. For a VPN connection, enable Remote Access on the host.
+3. On the host, choose **Pair iPhone or iPad…** in the Sill menu. Enter the 12-digit code in
+   Sill Viewer. Select a window or **Desktop**. Use the mouse, trackpad and keyboard as usual.
+   Command, Control, Option and Shift map directly. macOS reserves system shortcuts such as ⌘Tab.
+4. Use **Disconnect** in the viewer's Settings to end the session.
+
+Sill Viewer stores its pairing key and preferences in `~/Library/Application Support/Sill Viewer`.
+The key file is readable only by the current user. The host manages access in Settings › Devices.
+
+## Use it on Windows
 
 1. On the Mac, Sill for Mac 0.6 or later. Away from home: Sill › Settings › Remote Access on.
 2. Unzip `Sill-windows-x64.zip` and run `Sill.exe` (unsigned for now: SmartScreen › More info ›

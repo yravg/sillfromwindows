@@ -1,5 +1,5 @@
 //! When each decoded sample plays (iOSClient/AudioPlayout.swift's rules, in `timing`) and the output
-//! (cpal/WASAPI on Windows; a silent sink on Linux, where the timing is tested alone).
+//! (cpal on Windows and macOS; a silent sink on Linux, where the timing is tested alone).
 //!
 //! What this API gives the rules less than the Swift has, and what was chosen:
 //! * no seq or epoch: a seq is counted here, and a stamp that does not follow the packet before it
@@ -37,29 +37,29 @@ pub struct Playout {
     channels: u16,
     /// No device (Linux, or none could be opened): the clock drains the timeline.
     silent: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     device: Option<output::Handle>,
 }
 
 impl Playout {
-    /// Opens the output device on Windows; on Linux a silent sink.
+    /// Opens the output device on Windows and macOS; on Linux a silent sink.
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         let shared = Arc::new(Shared {
             engine: Mutex::new(Engine::new()),
             start: Instant::now(),
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let device = output::open(shared.clone());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let silent = device.is_none();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let silent = true;
         Playout {
             shared,
             input_rate: sample_rate.max(1),
             channels: channels.max(1),
             silent,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             device,
         }
     }
@@ -118,7 +118,7 @@ impl Playout {
     }
 
     pub fn stop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             if let Some(d) = self.device.take() {
                 d.stop();
@@ -157,7 +157,7 @@ pub fn resample(samples: &[f32], channels: usize, from: u32, to: u32) -> Vec<f32
     out
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod output {
     //! cpal's default output device, f32; the engine fills the callback (stereo to the first two
     //! channels, mono the mean, any device rate by linear interpolation). The stream lives on a

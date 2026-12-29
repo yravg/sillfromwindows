@@ -1,12 +1,13 @@
 import Foundation
 
-// H3 of docs/audio-plan.md (the packetizer): Sources/SillHost/AudioPacketizer.swift compiled on its own
-// with this file:
-//   swiftc -O Sources/SillHost/AudioPacketizer.swift Tests/checks/audio-packetizer/main.swift -o check
+// H3 of docs/audio-plan.md (the packetizer): Sources/SillAudio/AudioPacketizer.swift and the host's rules
+// around it, Sources/SillHost/AudioSourceRule.swift, compiled on their own with this file:
+//   swiftc -O Sources/SillAudio/AudioPacketizer.swift Sources/SillHost/AudioSourceRule.swift \
+//       Sources/SillHost/AudioQuiet.swift Tests/checks/audio-packetizer/main.swift -o check
 // The packet size from the first chunk; the stamps against the anchors (±1 µs); the continuity
 // tolerance at a quarter chunk ± 0.1 ms, later and earlier; a whole chunk missing; a format change;
 // a segment ended with nothing flushed and nothing filled; each block out with the chunk that
-// completes it; AudioSourceRule's table; PCMLayout's conversions; the first minute's tally.
+// completes it; AudioSourceRule's table; AudioNoAnswer (#706), a busy Mac's late answer; PCMLayout's conversions; the first minute's tally.
 var failures = 0
 var checks = 0
 func check(_ ok: Bool, _ what: @autoclosure () -> String, line: Int = #line) {
@@ -220,7 +221,7 @@ typealias R = AudioSourceRule
 let safari = AudioKey.app(pid: 501, name: "Safari"), safariRenamed = AudioKey.app(pid: 501, name: "Safari Technology Preview")
 let music = AudioKey.app(pid: 777, name: "Music")
 func rule(_ current: AudioKey, _ phase: R.Phase, since: Double = 0, _ wanted: AudioKey) -> R.Action {
-    R.decide(current: current, phase: phase, lastStartAt: 100, wanted: wanted, now: 100 + since)
+    R.decide(current: current, phase: phase, lastStartAt: 100, wanted: wanted, leftOff: false, now: 100 + since)
 }
 check(rule(.none, .idle, .none) == .keep, "none, and none wanted: nothing")
 check(rule(.none, .idle, safari) == .start, "none, an app wanted: start")
@@ -250,7 +251,7 @@ check(rule(safariStaged, .running, AudioKey.app(pid: 501, display: 77, name: "Sa
       "#365: the same app on the same display: kept running, and not started again 3 s after it ended")
 check(AudioKey.app(pid: 501, name: "Safari") == AudioKey.app(pid: 501, display: 0, name: "Safari"), "#365: no display given is display 0")
 func retryIn(_ phase: R.Phase = .ended, _ wanted: AudioKey = safari, failures: Int = 1, now: Double) -> Double? {
-    R.retryIn(phase: phase, wanted: wanted, lastStartAt: 100, failures: failures, now: now)
+    R.retryIn(phase: phase, wanted: wanted, lastStartAt: 100, failures: failures, leftOff: false, now: now)
 }
 check(near(retryIn(now: 100.3) ?? -1, 9.7) && retryIn(now: 100.25) == 9.75, "#365: failed 0.3 s in: retry in 9.7 s")
 check(retryIn(now: 125) == 0 && retryIn(now: 110) == 0, "#365: ended after 25 s of running: retry at once (and at exactly 10 s)")
@@ -271,6 +272,82 @@ check(R.failures(after: 2, ranFor: 0.4) == 3 && R.failures(after: 2, ranFor: 9.9
 check(R.failures(after: 4, ranFor: 10) == 1 && R.failures(after: 4, ranFor: 600) == 1 && R.failures(after: 0, ranFor: 25) == 1,
       "#365: an end after 10 s or more of running is the first of a new run")
 check(R.failures(after: -3, ranFor: nil) == 1, "#365: a count below 0 is none")
+
+// MARK: - A sound start that macOS never answered (#706)
+
+for wanted in [safari, music, .desktop, .test, safariStaged] {
+    for (current, phase) in [(safari, R.Phase.ended), (.none, .idle), (music, .ended), (.desktop, .ended)] as [(AudioKey, R.Phase)] {
+        for since in [0.0, 5, 10, 200] {
+            check(R.decide(current: current, phase: phase, lastStartAt: 100, wanted: wanted, leftOff: true, now: 100 + since) == .leaveOff,
+                  "#706: left off: \(wanted) is not asked for after \(current), \(since) s on")
+        }
+    }
+}
+check(R.decide(current: safari, phase: .ended, lastStartAt: 100, wanted: .none, leftOff: true, now: 101) == .stop
+      && R.decide(current: .none, phase: .idle, lastStartAt: 100, wanted: .none, leftOff: true, now: 101) == .keep,
+      "#706: left off, and none wanted: stop as ever")
+check([1, 2, 5, 60].allSatisfy { R.retryIn(phase: .ended, wanted: safari, lastStartAt: 100, failures: $0, leftOff: true, now: 500) == nil },
+      "#706: left off: no try on the ladder, however long ago")
+do {
+    var n = AudioNoAnswer()
+    check(!n.leftOff && !n.connected(devices: 1), "#706: the first device: nothing to lift")
+    n.startFailed(answered: true)
+    check(!n.leftOff, "#706: a start that macOS answered with a failure leaves the ladder as it is")
+    n.startFailed(answered: false)
+    check(n.leftOff, "#706: one start with no answer: left off")
+    n.startFailed(answered: true)
+    check(n.leftOff, "#706: …and a later failure does not lift it")
+    check(!n.connected(devices: 1) && n.leftOff, "#706: the same device, still there: left off")
+    check(!n.connected(devices: 0) && n.leftOff, "#706: it leaves: left off")
+    check(n.connected(devices: 1) && !n.leftOff, "#706: a device connects: asked for once more")
+    n.startFailed(answered: false)
+    check(n.leftOff && n.connected(devices: 2) && !n.leftOff, "#706: a second one beside it is a new connection too")
+    n.startFailed(answered: false)
+    check(!n.connected(devices: 1) && n.leftOff, "#706: one of the two leaves: left off")
+    check(n.connected(devices: 2), "#706: …and one more connects: once more")
+    check(!n.connected(devices: 3), "#706: nothing left off: nothing to lift")
+}
+do {
+    // A busy Mac: the answer comes, only late. Nothing hung, so the sound is not left off for the whole connection.
+    check(AudioNoAnswer.busy == 10, "#706: an answer up to 10 s late is a busy Mac's")
+    for (behind, lifts) in [(0.0, true), (0.3, true), (5.2, true), (10, true), (10.1, false), (56.6, false), (370.5, false)] {
+        var n = AudioNoAnswer()
+        check(!n.answeredLate(behind: behind) && !n.leftOff, "#706: nothing left off, an answer \(behind) s late: nothing to lift")
+        _ = n.connected(devices: 1)
+        n.startFailed(answered: false)
+        check(n.answeredLate(behind: behind) == lifts && n.leftOff == !lifts, "#706: answered \(behind) s late: \(lifts ? "tried again" : "left off")")
+        check(!n.answeredLate(behind: 1) || !lifts, "#706: …once")
+    }
+    // Lifted, the ladder has it: 10 s after the start that was slow, 20 s after the next one.
+    check(near(retryIn(failures: 1, now: 103.5) ?? -1, 6.5) && near(retryIn(failures: 2, now: 103.5) ?? -1, 16.5), "#706: then as after any start that failed")
+    // Send Audio turned off and on: the person asks.
+    var n = AudioNoAnswer()
+    check(!n.turnedOn() && !n.leftOff, "#706: Send Audio turned on, nothing left off: nothing to lift")
+    n.startFailed(answered: false)
+    check(n.turnedOn() && !n.leftOff, "#706: turned on again: asked for once more")
+    n.startFailed(answered: false)
+    check(n.leftOff && !n.connected(devices: 0) && n.leftOff, "#706: that one gets no answer either: left off again")
+}
+do {
+    // The report's shape: a start with no answer, then pictures that stop and start, other windows, the retry's own time.
+    // One start in all for a connection, whatever comes; the next connection has one more.
+    var starts = 0, n = AudioNoAnswer(), current = AudioKey.none, phase = R.Phase.idle, at = -1000.0, now = 0.0
+    func follow(_ wanted: AudioKey) {
+        switch R.decide(current: current, phase: phase, lastStartAt: at, wanted: wanted, leftOff: n.leftOff, now: now) {
+        case .keep: break
+        case .stop: (current, phase) = (.none, .idle)
+        case .leaveOff: (current, phase) = (wanted, .ended)
+        case .start: starts += 1; at = now; (current, phase) = (wanted, .ended); n.startFailed(answered: false)
+        }
+    }
+    for connection in 1...3 {
+        _ = n.connected(devices: 1)
+        for wanted in [safari, .none, safari, music, .none, .desktop, safari, safari] as [AudioKey] { now += 30; follow(wanted) }
+        check(starts == connection, "#706: connection \(connection): one start each, \(starts) in all")
+        _ = n.connected(devices: 0)
+        now += 30; follow(.none)
+    }
+}
 
 // MARK: - PCMLayout
 
@@ -331,6 +408,57 @@ do {
     q.add(frames: 1024, sampleRate: rate, hostTime: 1024 / rate + 0.005, silent: false)
     check(q.gaps == 0 && near(q.worstJitter, 0.005) && q.line.hasSuffix("5.0 ms from contiguous, 0 gaps, 0 silent."),
           "1024-frame buffers take 5.3 ms of jitter: \(q.line)")
+}
+
+// MARK: - The silence that is not sent (AudioQuiet)
+
+do {
+    check(AudioQuiet.after == 10, "after 10 s")
+    check(AudioQuiet.silent([0, 0, -0.0]) && !AudioQuiet.silent([0, 0, 1e-9]) && !AudioQuiet.silent([-1e-9, 0]), "pure silence alone: the quietest sample is a sound")
+    /// Chunks of 10 ms from `t`: what each was given, `silent` by its number.
+    func run(_ q: inout AudioQuiet, from t: Double, _ n: Int, silent: (Int) -> Bool = { _ in true }, allowed: (Int) -> Bool = { _ in true }) -> [AudioQuiet.Step] {
+        (0..<n).map { q.take(silent: silent($0), from: t + Double($0) * 0.01, to: t + Double($0 + 1) * 0.01, allowed: allowed($0)) }
+    }
+    var q = AudioQuiet()
+    let first = run(&q, from: 1000, 1500)
+    let rests = first.firstIndex(of: .rest) ?? -1
+    check((998...1000).contains(rests) && first[..<rests].allSatisfy { $0 == .send } && first[rests...].allSatisfy { $0 == .rest },
+          "ten seconds of silence sent, then nothing: from chunk \(rests)")
+    check(q.resting, "resting")
+    check(run(&q, from: 1015, 3, silent: { _ in false }) == [.wake, .send, .send], "the first sound wakes it at once, the next follow")
+    check(!run(&q, from: 1015.03, 990).contains(.rest), "…and the ten seconds start again")
+    var h = AudioQuiet()
+    let ticking = run(&h, from: 0, 5000, silent: { $0 % 900 != 0 })
+    check(ticking.allSatisfy { $0 == .send }, "a sound every 9 s: never a rest")
+    var o = AudioQuiet()
+    check(run(&o, from: 0, 3000, allowed: { _ in false }).allSatisfy { $0 == .send }, "an older device listens: the silence is sent, for good")
+    check(o.take(silent: true, from: 30, to: 30.01, allowed: true) == .rest, "it leaves: thirty seconds of silence are enough at once")
+    check(run(&o, from: 30.01, 2, allowed: { _ in false }) == [.wake, .send], "one joins in a rest: the silence comes back, from a segment's start")
+    var s = AudioQuiet()
+    _ = run(&s, from: 0, 600)
+    s.sourceChanged()
+    check(!run(&s, from: 6, 900).contains(.rest), "another source's silence is counted from its own first chunk")
+    _ = run(&s, from: 15, 300)
+    check(s.resting, "it rests in its turn")
+    s.sourceChanged()
+    check(run(&s, from: 18, 2) == [.rest, .rest] && s.take(silent: false, from: 18.02, to: 18.03, allowed: true) == .wake,
+          "a source started in a rest is as quiet until it plays")
+}
+for (F, P, size) in [(480, 240, 480), (512, 256, 1024)] {   // the sound after a rest: a packet of silence, then every frame of it
+    var p = AudioPacketizer(framesPerPacket: F, priming: P, channels: 2, sampleRate: rate)
+    let each = Double(size) / rate
+    for n in 0..<3 { _ = p.push(chunk(size, at: 10 + Double(n) * each, first: 1)) }
+    _ = p.push(PCMChunk(samples: [Float](repeating: 0, count: 100), channels: 2, sampleRate: rate, hostTime: 10 + 3 * each))   // left short of a block
+    p.rest()
+    let sound = chunk(size, at: 40, first: 7)
+    let lead = p.lead(before: sound), out = p.push(sound)
+    check(lead.count == 1 && lead[0].segmentStart && lead[0].index == 0 && lead[0].samples.allSatisfy { $0 == 0 } && lead[0].samples.count == 2 * F,
+          "\(size)-frame chunks: a segment starts with one packet of silence")
+    check(near(lead.first?.hostTime ?? 0, 40 - Double(F + P) / rate), "…stamped a packet and the priming before the sound")
+    check(out.count == size / F && out.first.map { contiguous($0, from: 7, count: F) } == true && !out.contains(where: \.segmentStart),
+          "…the sound's first chunk whole behind it, at once, nothing left waiting")
+    check(near(out.first?.hostTime ?? 0, 40 - Double(P) / rate), "…at its own time")
+    check(p.gaps == 0, "a rest is no gap: \(p.gaps)")
 }
 
 print("\(checks) checks, \(failures) failed")

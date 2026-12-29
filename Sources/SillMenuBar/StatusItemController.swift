@@ -15,8 +15,11 @@ struct MenuEntry: Equatable {
         /// menu is open, which does not rebuild it, and a toggle would then do the opposite of what
         /// the item shows.
         case setVirtualDisplay(Bool)
+        case setVirtualDesktop(Bool)
         case setDirectWireless(Bool)
         case setSendAudio(Bool)
+        /// Stay Awake, which a device turned on: off.
+        case endStayAwake
         case setMaxFPS(Int), setBitrate(Int), setCaptureScale(CGFloat)
         case toggleLaunchAtLogin
         case showLog, showSettings, quit
@@ -28,8 +31,18 @@ struct MenuEntry: Equatable {
         /// "‹device› Wants to Pair": the window that shows its code brought forward, else one
         /// opened on the Mac, asked by that device.
         case showPairingRequest(name: String, showing: Bool)
+        /// The question about a device on the USB cable, forward (CableAsk).
+        case showCableQuestion
         /// Sill 0.4 Is Available…: the release's page on GitHub, in the browser (UpdateChecker).
         case openUpdate(URL)
+        /// The answer to the hint that Direct Wireless Connection isn’t used (DirectUse): off, or kept on.
+        case answerDirectHint(turnOff: Bool)
+        /// Send Files to ‹device›…: the Open panel, its files to that device.
+        case sendFiles(HostStatusSnapshot.FileTarget)
+        /// Stop Transfer: that device's transfer one way stops (the device told).
+        case stopFiles(ObjectIdentifier, toDevice: Bool)
+        /// Show in Finder: the files from devices the card says were received.
+        case revealFiles([URL])
     }
 
     var kind: Kind
@@ -78,7 +91,7 @@ enum MenuBuilder {
     static func entries(presentation p: StatusPresentation, config: HostConfig, login: LoginState,
                         permissions: PermissionState,
                         update: (offer: UpdatePolicy.Offer, running: SillVersion)? = nil,
-                        install: UpdateMenuState = .none) -> [MenuEntry] {
+                        install: UpdateMenuState = .none, directHint: Bool = false) -> [MenuEntry] {
         var menu: [MenuEntry] = [MenuEntry(kind: .card, title: p.header)]
         for a in p.attention {
             let action: MenuEntry.Action = switch a.action {
@@ -87,7 +100,10 @@ enum MenuBuilder {
             case .showRemoteAccess: .showSettingsTab(.remoteAccess)
             case .showDevices: .showSettingsTab(.devices)
             case .showGeneral: .showSettingsTab(.general)
+            case .openSystemSettings(let page): .openUpdate(page)      // opened as any page is
+            case .showStreaming: .showSettingsTab(.streaming)
             case .pairingRequest(let name, let showing): .showPairingRequest(name: name, showing: showing)
+            case .cableQuestion: .showCableQuestion
             case .none: .none
             }
             menu.append(MenuEntry(kind: .item, title: a.title, subtitle: a.subtitle, enabled: action != .none,
@@ -105,12 +121,51 @@ enum MenuBuilder {
                                       subtitle: UpdatePolicy.menuSubtitle(running: update.running), action: .openUpdate(update.offer.url)))
             }
         }
+        // Direct Wireless Connection on for two weeks and never used (DirectUse): said until it is answered, once. Like an
+        // update it needs nothing of the person, so no warning and no glyph.
+        if directHint {
+            menu.append(MenuEntry(kind: .item, title: DirectWirelessWords.hintTitle, subtitle: DirectWirelessWords.hintSubtitle, children: [
+                MenuEntry(kind: .item, title: DirectWirelessWords.turnOff, action: .answerDirectHint(turnOff: true)),
+                MenuEntry(kind: .item, title: DirectWirelessWords.keepOn, action: .answerDirectHint(turnOff: false)),
+            ]))
+        }
         menu.append(.separator)
 
-        menu.append(MenuEntry(kind: .item, title: "Virtual Display", subtitle: p.virtualDisplayNote,
+        // Files (docs/files-plan.md §7.5, FilesMenu): Stop Transfer for each transfer running and Show in Finder for
+        // files received, under the card that shows them; then Send Files to ‹device›…, one item for one device, a
+        // submenu for two or more, each opening the Open panel; none while Share files with devices is off or no
+        // device takes files.
+        var filesGroup: [MenuEntry] = p.fileStops.map { MenuEntry(kind: .item, title: $0.title, action: .stopFiles($0.id, toDevice: $0.toDevice)) }
+        if !p.fileReveal.isEmpty {
+            filesGroup.append(MenuEntry(kind: .item, title: FilesMenu.showInFinder, action: .revealFiles(p.fileReveal)))
+        }
+        let send = { (c: FilesMenu.Choice) -> MenuEntry in
+            MenuEntry(kind: .item, title: c.title, action: .sendFiles(p.fileTargets[c.index]))
+        }
+        switch FilesMenu.item(names: p.fileTargets.map(\.name)) {
+        case .none: break
+        case .one(let choice): filesGroup.append(send(choice))
+        case .several(let title, let items): filesGroup.append(MenuEntry(kind: .item, title: title, children: items.map(send)))
+        }
+        if !filesGroup.isEmpty {
+            menu += filesGroup
+            menu.append(.separator)
+        }
+
+        // Stay Awake, only while a device's key keeps this Mac awake (MacKeyHub): what does it, and the way to end it here.
+        if let device = p.stayAwake {
+            menu.append(MenuEntry(kind: .item, title: MacKeyWords.stayAwake, subtitle: MacKeyWords.stayAwakeNote(device), checked: true,
+                                  action: .endStayAwake))
+            menu.append(.separator)
+        }
+
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Virtual Display"), subtitle: p.virtualDisplayNote,
                               checked: config.virtualDisplay, action: .setVirtualDisplay(!config.virtualDisplay)))
-        menu.append(MenuEntry(kind: .item, title: "Frame Rate", children: [60, 120].map { fps in
-            MenuEntry(kind: .item, title: "Up to \(fps) fps", checked: config.maxFPS == fps, action: .setMaxFPS(fps))
+        // The Virtual Desktop (phase 2b): a desktop of Sill's own after this Mac's screens, its subtitle what it is doing.
+        menu.append(MenuEntry(kind: .item, title: VirtualDesktopWords.menuItem, subtitle: p.virtualDesktopNote,
+                              checked: config.virtualDesktop, action: .setVirtualDesktop(!config.virtualDesktop)))
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Frame Rate"), children: SettingsChoices.maxFPS.map { fps in
+            MenuEntry(kind: .item, title: String(localized: "Up to \(fps) fps"), checked: config.maxFPS == fps, action: .setMaxFPS(fps))
         }))
         var quality = QualityPreset.allCases.map { preset in
             MenuEntry(kind: .item, title: preset.title, checked: config.bitrate == preset.rawValue, action: .setBitrate(preset.rawValue))
@@ -121,58 +176,58 @@ enum MenuBuilder {
         // The home quality, as ever; while every connected device is away, the subtitle says which
         // quality runs instead (the away one is set in Settings › Streaming, never here).
         let qualityNote = p.away
-            ? "Away from home now: \(QualityPreset.shortTitle(bitrate: config.awayBitrate, captureScale: Double(config.awayCaptureScale)))"
-            : "Per 60 fps; a 120 fps stream gets twice as much"
-        menu.append(MenuEntry(kind: .item, title: "Quality", subtitle: qualityNote, children: quality))
+            ? String(localized: "Away from home now: \(QualityPreset.shortTitle(bitrate: config.awayBitrate, captureScale: Double(config.awayCaptureScale)))")
+            : String(localized: "Per 60 fps; a 120 fps stream gets twice as much")
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Quality"), subtitle: qualityNote, children: quality))
         // Standard is one pixel a point: a quarter of a Retina display's pixels, and on a 1x display
         // the same capture as Retina (CaptureScale holds the knob to the display's own scale).
-        menu.append(MenuEntry(kind: .item, title: "Resolution", children: [
-            MenuEntry(kind: .item, title: "Retina", checked: config.captureScale >= 1.5, action: .setCaptureScale(2)),
-            MenuEntry(kind: .item, title: "Standard", subtitle: "On a Retina display, a quarter of the pixels to encode",
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Resolution"), children: [
+            MenuEntry(kind: .item, title: String(localized: "Retina"), checked: config.captureScale >= 1.5, action: .setCaptureScale(2)),
+            MenuEntry(kind: .item, title: String(localized: "Standard"), subtitle: String(localized: "On a Retina display, a quarter of the pixels to encode"),
                       checked: config.captureScale < 1.5, action: .setCaptureScale(1)),
         ]))
         // The last of what streams: the sound of it (docs/audio-plan.md §6), a beta, which its title
         // says (in the title, so menu.txt and VoiceOver have it too). Absolute, like Virtual Display:
         // it sets the value it showed.
-        menu.append(MenuEntry(kind: .item, title: "Send Audio (Beta)", subtitle: "The Mac keeps playing it too",
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Send Audio (Beta)"), subtitle: String(localized: "The Mac keeps playing it too"),
                               checked: config.sendAudio, action: .setSendAudio(!config.sendAudio)))
         menu.append(.separator)
 
         // How Sill runs on this Mac, not the picture: devices reach it over peer-to-peer Wi-Fi too.
         // Here as well as in Settings because it is situational (on in a café, off at home).
-        menu.append(MenuEntry(kind: .item, title: "Direct Wireless Connection",
-                              subtitle: "No shared network needed; Wi\u{2011}Fi streams can stutter",
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Direct Wireless Connection"),
+                              subtitle: p.directWirelessNote,
                               checked: config.directWireless, action: .setDirectWireless(!config.directWireless)))
         // Opens the pane rather than toggling: turning it on is worth reading what it does, and the
         // internet switch stays one deliberate step deeper, never in the menu.
         if let note = p.remoteAccessNote {
-            menu.append(MenuEntry(kind: .item, title: "Remote Access…", subtitle: note, action: .showSettingsTab(.remoteAccess)))
+            menu.append(MenuEntry(kind: .item, title: String(localized: "Remote Access…"), subtitle: note, action: .showSettingsTab(.remoteAccess)))
         }
         var loginNote: String?
-        if !login.available { loginNote = "Available when Sill runs from its app bundle" }
+        if !login.available { loginNote = String(localized: "Available when Sill runs from its app bundle") }
         else if let error = login.error { loginNote = error }
-        else if login.needsApproval { loginNote = "Approve Sill in System Settings › Login Items" }
-        menu.append(MenuEntry(kind: .item, title: "Launch at Login", subtitle: loginNote, checked: login.on,
+        else if login.needsApproval { loginNote = String(localized: "Approve Sill in System Settings › Login Items") }
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Launch at Login"), subtitle: loginNote, checked: login.on,
                               enabled: login.available, action: .toggleLaunchAtLogin))
-        menu.append(MenuEntry(kind: .item, title: "Permissions", children: [
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Permissions"), children: [
             permissions.screenRecording
-                ? MenuEntry(kind: .item, title: "Screen Recording: Allowed", enabled: false)
-                : MenuEntry(kind: .item, title: "Screen Recording: Not Allowed…", action: .allowScreenRecording),
+                ? MenuEntry(kind: .item, title: String(localized: "Screen Recording: Allowed"), enabled: false)
+                : MenuEntry(kind: .item, title: String(localized: "Screen Recording: Not Allowed…"), action: .allowScreenRecording),
             permissions.accessibility
-                ? MenuEntry(kind: .item, title: "Accessibility: Allowed", enabled: false)
-                : MenuEntry(kind: .item, title: "Accessibility: Not Allowed…", action: .allowAccessibility),
+                ? MenuEntry(kind: .item, title: String(localized: "Accessibility: Allowed"), enabled: false)
+                : MenuEntry(kind: .item, title: String(localized: "Accessibility: Not Allowed…"), action: .allowAccessibility),
             .separator,
-            MenuEntry(kind: .item, title: "Open Privacy & Security…", action: .openPrivacy),
+            MenuEntry(kind: .item, title: String(localized: "Open Privacy & Security…"), action: .openPrivacy),
         ]))
         menu.append(.separator)
 
         if p.remoteAccessNote != nil {
-            menu.append(MenuEntry(kind: .item, title: "Pair iPhone or iPad…", enabled: p.canPair, action: .showPairing))
+            menu.append(MenuEntry(kind: .item, title: String(localized: "Pair iPhone or iPad…"), enabled: p.canPair, action: .showPairing))
         }
-        menu.append(MenuEntry(kind: .item, title: "Show Log…", action: .showLog))
-        menu.append(MenuEntry(kind: .item, title: "Settings…", key: ",", action: .showSettings))
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Show Log…"), action: .showLog))
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Settings…"), key: ",", action: .showSettings))
         menu.append(.separator)
-        menu.append(MenuEntry(kind: .item, title: "Quit Sill", key: "q", action: .quit))
+        menu.append(MenuEntry(kind: .item, title: String(localized: "Quit Sill"), key: "q", action: .quit))
         return menu
     }
 
@@ -189,7 +244,7 @@ enum MenuBuilder {
         let update = (model.updater.offered ?? model.updates.offer).flatMap { offer in model.updates.runningVersion.map { (offer: offer, running: $0) } }
         if update != nil { model.updater.refresh() }
         return entries(presentation: model.presentation, config: model.settings.config, login: login, permissions: permissions,
-                       update: update, install: model.updater.menu)
+                       update: update, install: model.updater.menu, directHint: model.settings.directHintDue)
     }
 
     /// The menu as text, for the previews: "✓" checked, "⚠" attention, "(off)" disabled.
@@ -203,7 +258,7 @@ enum MenuBuilder {
                 guard let p = card else { out += indent + "[card]\n"; continue }
                 out += indent + "[card] \(p.header)\n"
                 if let s = p.subtitle { out += indent + "       \(s)\n" }
-                for row in [p.source].compactMap({ $0 }) + p.devices {
+                for row in [p.source].compactMap({ $0 }) + p.devices + p.files {
                     out += indent + "       · \(row.title)\(row.detail.map { " — \($0)" } ?? "")\n"
                 }
             case .item:
@@ -232,12 +287,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     private let model: AppModel
     private let card: NSHostingView<LiveStatusCard>
-    private var glyph: StatusGlyph.State?
+    private var glyph: (state: StatusGlyph.State, icon: MenuBarIcon)?
     private var menuOpen = false
+    /// Files dragged onto the icon (FilesMenu.drop): a clear view over the button that takes drags, never clicks.
+    private let drop = IconDrop()
+    /// A drop with several devices to choose from: its files until the choice menu, opened from a run-loop Timer
+    /// (the modal-loop rule), is answered.
+    private var dropped: [URL] = []
 
     private static let attentionImage: NSImage? = {
         let config = NSImage.SymbolConfiguration(paletteColors: [.systemOrange])
-        let image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Needs attention")?
+        let image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: String(localized: "Needs attention"))?
             .withSymbolConfiguration(config)
         image?.isTemplate = false
         return image
@@ -252,15 +312,83 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         item.menu = menu
+        if let button = item.button {
+            drop.frame = button.bounds
+            drop.autoresizingMask = [.width, .height]
+            button.addSubview(drop)
+        }
+        drop.decide = { [weak self] urls in self?.dropAnswer(urls) ?? .refused }
+        drop.take = { [weak self] urls, answer in self?.take(urls, answer) }
+        // Another drawing (issue #495): a device's app icon, the switch, a choice in Settings.
+        model.settings.onMenuBarIconChange = { [weak self] in self?.show(model.presentation) }
         show(model.presentation)
+    }
+
+    // MARK: Files dropped on the icon
+
+    /// What a drop of these files does now: refused unless Share files with devices is on, the Mac unlocked and a
+    /// paired device that takes files connected (the menu's targets), and every item one Sill sends.
+    private func dropAnswer(_ urls: [URL]) -> FilesMenu.Drop {
+        FilesMenu.drop(targets: model.presentation.fileTargets.count, items: urls.map(FileItems.kind))
+    }
+
+    private func take(_ urls: [URL], _ answer: FilesMenu.Drop) {
+        let targets = model.presentation.fileTargets
+        switch answer {
+        case .refused: break
+        case .send(let index):
+            guard targets.indices.contains(index) else { return }
+            model.coordinator?.sendFiles(urls, to: targets[index])
+        case .choose:
+            dropped = urls
+            // Never popUp from the drag's own callback: a Timer on the run loop opens it (the modal-loop rule).
+            let timer = Timer(timeInterval: 0, target: self, selector: #selector(showDropChoices), userInfo: nil, repeats: false)
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    /// The devices to send the dropped files to, at the icon.
+    @objc private func showDropChoices() {
+        guard let button = item.button, !dropped.isEmpty else { return }
+        let targets = model.presentation.fileTargets
+        let choices = NSMenu(title: FilesMenu.dropTitle)
+        choices.autoenablesItems = false
+        let header = NSMenuItem(title: FilesMenu.dropTitle, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        choices.addItem(header)
+        for c in FilesMenu.dropChoices(names: targets.map(\.name)) {
+            let item = NSMenuItem(title: c.title, action: #selector(dropChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = DropChoice(device: targets[c.index], urls: dropped)
+            choices.addItem(item)
+        }
+        dropped = []
+        choices.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    private final class DropChoice {
+        let device: HostStatusSnapshot.FileTarget
+        let urls: [URL]
+        init(device: HostStatusSnapshot.FileTarget, urls: [URL]) { self.device = device; self.urls = urls }
+    }
+
+    @objc private func dropChosen(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? DropChoice else { return }
+        model.coordinator?.sendFiles(choice.urls, to: choice.device)
     }
 
     /// The glyph, tooltip and accessibility label for a new presentation.
     func show(_ p: StatusPresentation) {
         guard let button = item.button else { return }
-        if glyph != p.glyph {
-            glyph = p.glyph
-            button.image = StatusGlyph.image(p.glyph)
+        let icon = model.settings.menuBarIcon
+        if glyph?.state != p.glyph || glyph?.icon != icon {
+            // One line per change of drawing, and none for the original a launch starts with.
+            if glyph?.icon != icon, glyph != nil || icon != .standard {
+                print(MenuBarIcon.Copy.line(icon, follows: model.settings.menuBarIconFollows,
+                                            said: model.settings.deviceIcons.latest?.icon, from: model.menuBarIconDevice))
+            }
+            glyph = (p.glyph, icon)
+            button.image = StatusGlyph.image(p.glyph, icon: icon)
         }
         button.toolTip = p.tooltip
         button.setAccessibilityLabel(p.accessibilityLabel)
@@ -328,8 +456,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .allowAccessibility: model.permissions.requestAccessibility()
         case .openPrivacy: model.permissions.openPrivacyPane()
         case .setVirtualDisplay(let on): model.settings.config.virtualDisplay = on
+        case .setVirtualDesktop(let on): model.settings.config.virtualDesktop = on
         case .setDirectWireless(let on): model.settings.config.directWireless = on
         case .setSendAudio(let on): model.settings.config.sendAudio = on
+        case .endStayAwake: model.coordinator?.endStayAwake()
         case .setMaxFPS(let fps): model.settings.config.maxFPS = fps
         case .setBitrate(let bitrate): model.settings.config.bitrate = bitrate
         case .setCaptureScale(let scale): model.settings.config.captureScale = scale
@@ -339,8 +469,58 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .showSettingsTab(let tab): model.showSettings?(tab)
         case .showPairing: model.pairDevice()
         case .showPairingRequest(let name, let showing): model.showPairingRequest(name: name, showing: showing)
+        case .showCableQuestion: model.bringCableQuestionForward?()
         case .openUpdate(let url): NSWorkspace.shared.open(url)   // the browser; no modal loop
+        case .answerDirectHint(let turnOff): model.settings.answerDirectHint(turnOff: turnOff)
+        case .sendFiles(let target): model.sendFiles(to: target)   // the Open panel's `begin`
+        case .stopFiles(let id, let toDevice): model.coordinator?.stopFiles(device: id, toDevice: toDevice)
+        case .revealFiles(let urls): NSWorkspace.shared.activateFileViewerSelecting(urls)
         case .quit: NSApp.terminate(nil)
         }
+    }
+}
+
+/// A clear view over Sill's menu bar icon that takes files dragged onto it (docs/files-plan.md §7.5): the drag shows
+/// a copy where `decide` takes them and is refused otherwise (macOS slides the files back); a drop hands them to `take`.
+/// It never takes a click (its hit test passes them to the button under it); AppKit finds a drag's destination by the
+/// types a view registered, not by that hit test.
+@MainActor
+final class IconDrop: NSView {
+    var decide: (([URL]) -> FilesMenu.Drop)?
+    var take: (([URL], FilesMenu.Drop) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func urls(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    /// One drag's answer, worked out once (it is asked at every move over the icon).
+    private var last: (drag: Int, answer: FilesMenu.Drop)?
+
+    private func answer(_ info: NSDraggingInfo) -> FilesMenu.Drop {
+        if let last, last.drag == info.draggingSequenceNumber { return last.answer }
+        let a = decide?(urls(info)) ?? .refused
+        last = (info.draggingSequenceNumber, a)
+        return a
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { answer(sender) == .refused ? [] : .copy }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { answer(sender) == .refused ? [] : .copy }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { answer(sender) != .refused }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let files = urls(sender)
+        let a = decide?(files) ?? .refused
+        guard a != .refused else { return false }
+        take?(files, a)
+        return true
     }
 }

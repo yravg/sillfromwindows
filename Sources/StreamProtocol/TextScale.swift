@@ -13,7 +13,8 @@ import Foundation
 /// there a nil scale leaves the window alone again.
 ///
 /// Aa sizes a window, never the Desktop (the host ignores a viewport's scale for it), so it can be
-/// used only while a window streams (`selectable`; Noah, 2026-10-29): elsewhere every bar dims it.
+/// used only while a window streams (`selectable`; Noah, 2026-10-29): elsewhere every bar dims it. Nor one in
+/// the Mac's full screen, which has the size of the Mac's screen (`WindowInfo.fullScreen`).
 ///
 /// Pure: the control (StreamScreen's `TextScaleControl`) and the host both ask here.
 public enum TextScale {
@@ -39,9 +40,14 @@ public enum TextScale {
         return detents.min { abs($0 - clamped) < abs($1 - clamped) } ?? 1.0
     }
 
+    /// Aa's first place: the text is not scaled. A word of its own: it stands in the width of a figure.
+    public static var offWord: String {
+        String(localized: "Off (Text size)", defaultValue: "Off", comment: "Aa’s first place, beside 1× and 1.25×: very little room")
+    }
+
     /// "Off", or the scale with trailing zeros dropped and "×" after it: 0.5×, 1×, 1.25×.
     public static func title(at position: Double) -> String {
-        position == off ? "Off" : number(position) + "×"
+        position == off ? offWord : number(position) + "×"
     }
 
     /// 0.5, 0.75, 1, 1.25, 1.5: trailing zeros dropped, and "1" rather than "1.0".
@@ -54,7 +60,7 @@ public enum TextScale {
 
     /// What VoiceOver speaks: "Off", or "1.25 times".
     public static func spoken(at position: Double) -> String {
-        position == off ? "Off" : number(position) + " times"
+        position == off ? offWord : String(localized: "\(number(position)) times")
     }
 
     /// The detent one step along for an accessibility increment (`up`) or decrement, stopping at the ends.
@@ -92,12 +98,15 @@ public enum TextScale {
     /// device's panel at Aa's scale; it ignores the scale for the Desktop, and with nothing streaming
     /// there is nothing to size. Noah, 2026-10-29: "it should not be selectable while you are in
     /// desktop mode, misleading". Elsewhere every bar dims Aa, its ruler never opens and VoiceOver hears
-    /// `unavailableHint`; the scale it shows stays, for the next window.
-    public static func selectable(streaming source: StreamSource) -> Bool {
-        if case .window = source { return true }
+    /// `unavailableHint`; the scale it shows stays, for the next window. `fullScreen`: the Mac says the
+    /// window is in its full screen, where nothing sizes it (`fullScreenHint` then).
+    public static func selectable(streaming source: StreamSource, fullScreen: Bool = false) -> Bool {
+        if case .window = source { return !fullScreen }
         return false
     }
 
     /// What VoiceOver hears after a dimmed Aa's name and value.
-    public static let unavailableHint = "Available for a window."
+    public static let unavailableHint = String(localized: "Available for a window.")
+    /// The same while the window that streams is in the Mac's full screen.
+    public static let fullScreenHint = String(localized: "Available once the window is out of full screen.")
 }

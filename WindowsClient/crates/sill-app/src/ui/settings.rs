@@ -1,8 +1,8 @@
 //! OWNER: worker U3. The Settings panel (iOSClient/HostSettingsPanel.swift): the Mac's stream
-//! settings through the ledger (kinds 16/17), this PC's own preferences, Disconnect.
+//! settings through the ledger (kinds 16/17), this device's own preferences, Disconnect.
 //!
 //! Every control sends one [`Command`]; what it shows is the ledger's view (`settings_shown`, the
-//! Mac's state with this PC's unanswered picks over it), else the Mac's own. A row whose shown
+//! Mac's state with this device's unanswered picks over it), else the Mac's own. A row whose shown
 //! value differs from the Mac's is pending and says so with a small spinner. Words are
 //! HostSettingsPanel.swift's and AwayCopy.swift's, with "PC" for "iPad".
 use std::sync::mpsc::Sender;
@@ -155,7 +155,7 @@ impl SettingsUi {
         } else {
             ui.add(
                 egui::Label::new(format!(
-                    "Update Sill on {mac} to change its settings from this PC."
+                    "Update Sill on {mac} to change its settings from this device."
                 ))
                 .wrap(),
             );
@@ -419,7 +419,7 @@ fn away_header(a: &AwayQuality) -> String {
     }
 }
 
-/// AwayCopy.footnote (the two away cases; the at-home one needs the Mac's kind 18, which this PC
+/// AwayCopy.footnote (the two away cases; the at-home one needs the Mac's kind 18, which this device
 /// does not read).
 fn away_footnote(a: &AwayQuality, mac: &str) -> Option<String> {
     let home = whole(&QualityPreset::short_title(
@@ -478,10 +478,10 @@ fn link_callout(
     ))
 }
 
-// ---- this PC ----------------------------------------------------------------------------------
+// ---- this device ----------------------------------------------------------------------------------
 
 fn this_pc_group(ui: &mut egui::Ui, model: &AppModel, tx: &Sender<Command>) {
-    widgets::group_title(ui, "This PC");
+    widgets::group_title(ui, if crate::ON_MAC { "This Mac" } else { "This PC" });
     let prefs = &model.prefs;
     let pref = |p: Preference| {
         let _ = tx.send(Command::SetPreference(p));
@@ -513,24 +513,26 @@ fn this_pc_group(ui: &mut egui::Ui, model: &AppModel, tx: &Sender<Command>) {
         ) {
             pref(Preference::ReverseScrolling(v));
         }
-        widgets::divider(ui);
-        if let Some(v) = widgets::toggle_row(
-            ui,
-            "Windows key is Command",
-            prefs.windows_key_is_command,
-            true,
-            false,
-        ) {
-            pref(Preference::WindowsKeyIsCommand(v));
+        if !crate::ON_MAC {
+            widgets::divider(ui);
+            if let Some(v) = widgets::toggle_row(
+                ui,
+                "Windows key is Command",
+                prefs.windows_key_is_command,
+                true,
+                false,
+            ) {
+                pref(Preference::WindowsKeyIsCommand(v));
+            }
         }
     });
     if model.stream.mac_clipboard {
         widgets::footnote(
             ui,
             &if prefs.share_clipboard {
-                format!("Text you copy on {mac} is ready to paste on this PC, and text you copy here is ready to paste on {mac}.")
+                format!("Text you copy on {mac} is ready to paste on this device, and text you copy here is ready to paste on {mac}.")
             } else {
-                format!("Nothing you copy goes between this PC and {mac} while this is off.")
+                format!("Nothing you copy goes between this device and {mac} while this is off.")
             },
             false,
         );
@@ -540,17 +542,27 @@ fn this_pc_group(ui: &mut egui::Ui, model: &AppModel, tx: &Sender<Command>) {
         "Turns the mouse wheel and the trackpad’s two-finger scroll around.",
         false,
     );
-    widgets::footnote(
+    if !crate::ON_MAC {
+        widgets::footnote(
         ui,
         "Off: Ctrl does what Command does on the Mac, so Ctrl+C copies. On: the Windows key is Command.",
         false,
     );
+    }
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(
-            RichText::new(format!("Sill for Windows {}", env!("CARGO_PKG_VERSION")))
-                .size(theme::TEXT_SMALL)
-                .color(theme::MUTED),
+            RichText::new(format!(
+                "{} {}",
+                if crate::ON_MAC {
+                    crate::APP_NAME
+                } else {
+                    "Sill for Windows"
+                },
+                env!("CARGO_PKG_VERSION")
+            ))
+            .size(theme::TEXT_SMALL)
+            .color(theme::MUTED),
         )
         .wrap(),
     );
@@ -611,13 +623,13 @@ fn whole(t: &str) -> String {
 }
 
 fn stream_footer() -> String {
-    "Quality is per 60 fps; a 120 fps stream gets twice as much. Ultra and Extreme need a wired network or very fast Wi\u{2011}Fi; if the picture lags, step down. A frame rate above what this PC’s screen refreshes changes nothing for it.".into()
+    "Quality is per 60 fps; a 120 fps stream gets twice as much. Ultra and Extreme need a wired network or very fast Wi\u{2011}Fi; if the picture lags, step down. A frame rate above what this device’s screen refreshes changes nothing for it.".into()
 }
 
 fn send_audio_footer(send: Option<bool>, muted: bool, mac: &str) -> String {
     let mute = format!(
-        " Mute silences it on this PC alone; {mac} keeps sending and playing it.{}",
-        if muted { " This PC is muted." } else { "" }
+        " Mute silences it on this device alone; {mac} keeps sending and playing it.{}",
+        if muted { " This device is muted." } else { "" }
     );
     match send {
         Some(true) => format!(
@@ -626,7 +638,7 @@ fn send_audio_footer(send: Option<bool>, muted: bool, mac: &str) -> String {
         Some(false) => format!(
             "Beta. Turn this on to hear what streams on every connected device; {mac} keeps playing it too.{mute}"
         ),
-        None => format!("Beta. Update Sill on {mac} to hear its sound on this PC."),
+        None => format!("Beta. Update Sill on {mac} to hear its sound on this device."),
     }
 }
 

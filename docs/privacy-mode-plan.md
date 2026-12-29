@@ -8,8 +8,9 @@ merged in as they are (as #355 carried #173), so #184 shows as merged when it la
 change, nothing on the device.
 
 In two pull requests (open decision 16): **part 1**, the lock when the last device leaves (#283, #275), is branch
-`privacy-lock`, built on #184's head as this plan says; **part 2**, darkening the screen, waits for G0. Progress at
-the end.
+`privacy-lock`, built on #184's head as this plan says (merged as #402); **part 2**, darkening the screen, is branch
+`privacy-darken` (#400), built for real once Noah ran G0 on 2026-11-23 (G0's results, under Tests). Progress at the
+end.
 
 ## What it is, in a user's words
 
@@ -118,6 +119,14 @@ glue.
    Usually both start together (the last session was a counting one). With `.away` and a home session still
    connected, the dark's ends with `lift` and no lock; the lock's starts when that home session leaves. With `darken`
    off, only the lock's runs, with no windows: #283 alone.
+   **Changed in run 6 of PR #400 (Noah, 2026-11-24, after his first try: 30 s was too long, "could we make it
+   fast?"):** the dark's wait is Settings' Stay dark after the last device leaves, 5 s by default or 30 s; with no lock
+   to follow it, its hint says when the screen comes back, and a key or click at the Mac lights it at once and locks
+   nothing (the lock at a key is for while a device is connected). With Lock this Mac when the last device leaves on,
+   nothing changed: the black holds until the lock shows, bounded by the lock's own 30 s + `lockConfirm` + the slack,
+   and a key or click in that wait locks. Whether a device left on purpose is not told apart: that needs a word on the
+   wire (a device's Disconnect and its own liveness check both close the connection cleanly, and the second
+   reconnects), so every departure waits the same.
 7. **Someone at the Mac (`local`).** While dark and the Mac reads unlocked, an input event that Sill did not post (it
    lacks `eventTag`, below): a key down or a mouse button down with `keysLock` on asks `lock` (at most once per
    `lockConfirm`), and shows the hint; with `keysLock` off it only shows the hint (the key reaches the app, unseen).
@@ -128,22 +137,34 @@ glue.
    (⌃⌘Q, macOS's own lock, which an observer never stops), and the line says so.
 8. **Taken back (`takenBack`).** An unlock while dark (the reading becomes unlocked after screen locked or off
    console) is the Mac's own when no device input was posted at the locked screen in the `remoteUnlockWindow`
-   (10 s) before it: `lift`, and the windows stay down until no session at all is connected, or a switch changes. An
+   (10 s) before it: `lift`, and the windows stay down until no session at all is connected, or a switch changes; with
+   no session connected at that unlock (the wait or the hold after the last device left) the waits end and nothing is
+   kept, so the next device to connect darkens as usual (Noah's test, 2026-12-08). An
    unlock right after a paired device typed at the lock screen (LockPolicy posts only a paired session's input there)
    is the device's: the windows stay. Off console nothing is posted for anyone, so a return to the console is always
    the Mac's own. Touch ID and an Apple Watch unlock are the Mac's own: the owner is at it.
 9. **A switch changed.** `darken` off: `lift` at once, its grace cancelled (`lockAfterSession`'s own timer goes on).
    Turned on with a counting session connected: `raise` at once. Any change clears `takenBack`, so the owner who took
    the Mac back darkens it again by turning the switch off and on.
-10. **No display to type at (#298).** No lock under rule 6 while the Mac has no physical screen and no display of
-    Sill's that would show the lock screen at the next connect (#200's headless display, once merged): the password
-    could not be typed back from a device. The line says so, and Settings shows it.
+10. **No display to type at (#298), and a Mac with no screen.** No lock under rule 6 where a device that comes back could
+    not type the password. A Mac with a screen locks as ever. On a Mac with no screen (a Mac mini or Studio with no
+    monitor) nobody can type at the Mac itself, so a device is the only way in (Noah, 2026-12-08: a Mac whose only
+    display is Sill's is to lock; built 2026-12-21): Sill locks it only while its own Desktop display (#200's) is there at
+    the wait's end and nothing a returning device needs is missing (`WayBack`): its switch on (Make a display when this
+    Mac has no screen), the guard for #380 clear, Screen Recording, Accessibility, and a paired device in the visit, with
+    one still paired (LockPolicy posts only a paired session's keys at a lock screen). Sill's stage display never counts,
+    nor macOS's own stand-in, whose login window refuses the right password typed from a device. Otherwise the Mac stays
+    unlocked, the line says which is missing, and Settings shows what a person can set right; what the next device's
+    session may bring by itself (the display, a paired device) it says only once a wait ended without it. Why a device
+    always gets in again: "A Mac with no screen", below.
 11. **Quitting.** `lift` at once; nothing locked (a quit is the Mac's own user, a logout or an update's restart; an
     automatic update waits for 5 minutes with no device anyway).
 12. **A hung Sill (`hangLimit` 10 s, `relaunchSpacing` 600 s).** While dark the main actor beats once a second; a
     watchdog off the main actor that misses `hangLimit` of beats prints its line, opens Sill again (once per
     `relaunchSpacing`) and ends this one at once (`_exit`, no atexit handler that could wait on the stuck thread).
-    The windows go with the process. The decision (`watchdogFires(lastBeat:now:dark:)`) is pure.
+    The windows go with the process. The decision (`watchdogFires(lastBeat:now:dark:)`) is pure. Since 2026-12-22 a
+    stuck Sill opens itself again in every other state too, after 60 s (`ReopenPolicy`), and either way the next Sill
+    takes over the lock owed when the last device leaves (part 1), as after a dropped connection.
 13. **Screens (`screens`).** Every screen AppKit lists but Sill's own displays (vendor 0x5111) and zero-size frames
     (#184's filter). Re-synced at every display change; a new display's window ordered in before the old ones go
     (D12), from the display reconfiguration callback as early as macOS tells.
@@ -182,6 +203,27 @@ screens never a Sill display or zero size; the watchdog only while dark, only pa
   display keeps compositing meanwhile (risk 2).
 - **The waking click** (PR #228) reads `CGDisplayIsAsleep`, which the windows do not change.
 - **The off-console view** (#316) is about another user on the console; nothing here touches it.
+
+## A Mac with no screen: why a device always gets in again (rule 10; 2026-12-21)
+
+Read from the code, and held by `Tests/checks/screenless-lock` (the real rules in a modelled Mac, three ways back in for
+every lock) and `Scripts/privacy-check/live.py`'s `screenless` and `screenlessrestart` on loopback:
+
+1. **Sill's display stays.** With no working screen it goes only once a real one has worked 2 s
+   (`HeadlessDesktopPolicy.Watch.release`, all that is asked as the last device leaves), when this session leaves the
+   console, when its switch is turned off (at the Mac alone, which is locked), and as Sill quits. The lock and the
+   displays' sleep take nothing away.
+2. **It is made again at a locked screen.** Taken by macOS (a sleep, display arbitration) or gone with a restart of Sill
+   (an update), it is made for the next device within 3 s of its Desktop: `LockPolicy.makesDesktopDisplay` takes a locked
+   screen, and a device asks for the Desktop by itself on a connection's first list (`DiscoveryPolicy.autoDesktop`).
+3. **The connection wakes it.** At a locked screen a connect declares user activity (`LockPolicy.allowed`'s
+   `wakeOnConnect`, `DisplayWake`), which wakes every display, as each tap and key does.
+4. **Its keys arrive** from a paired session alone, and only with Accessibility: so both are conditions of the lock.
+
+What this cannot promise: a Mac where Sill itself isn't running (it stopped, or the Mac restarted to its login window),
+where no device gets in, locked or not, until someone logs in another way (Screen Sharing, a monitor and a keyboard); that
+macOS makes the display when asked; and that its lock screen takes the right password on Sill's display (it did on a
+MacBook with its lid closed; a Mac with no monitor at all is Noah's to try, docs/steps/2026-12-21-lock-screenless.md).
 
 ## Beside the related work
 
@@ -309,7 +351,14 @@ Settings › Devices, section header **While a Device Uses This Mac**:
 - Warning, no Accessibility: "Sill needs Accessibility to notice a key pressed on this Mac. Allow it in Settings ›
   Permissions."
 - Warning, no display to type at (rule 10): "This Mac has no display to show its lock screen on, so Sill won’t lock it:
-  you couldn’t type its password from a device."
+  you couldn’t type its password from a device." Since 2026-12-21 only where Sill can make none of its own; a Mac with no
+  screen says what is missing: "This Mac has no screen, and Sill’s own display for it is turned off, so Sill won’t lock it:
+  you couldn’t type its password from a device. Turn on Make a display when this Mac has no screen in Settings ›
+  Displays." / "…, and Sill stopped twice while making its display, … Choose Try Again in Settings › Displays." / "…, and
+  Sill needs Screen Recording to show its lock screen on a device, so Sill won’t lock it. Allow it in Settings ›
+  Permissions." / "…, and Sill needs Accessibility to type its password from a device, …". After a wait that ended without
+  them: "Sill couldn’t lock this Mac the last time: it has no screen, and no paired device used it, so none could type its
+  password again." / "…, and Sill’s display for it wasn’t there, so no device could type its password."
 - Warning, the last lock failed: "Sill couldn’t lock this Mac the last time: ‹why›."
 - Note, only if G0 shows covered apps stop drawing: "While the screen is dark, some apps stop drawing what it covers:
   the Desktop, and windows streamed with Virtual Display off, can stop updating on your device. Windows on Sill’s own
@@ -329,8 +378,12 @@ Sill.log ("Privacy:" lines, one per change):
 - At a session's end: "Privacy: couldn’t lock this Mac (macOS has no SACLockScreenImmediate); its display sleeps
   instead." / "… (it still read unlocked 3 s later) …". At a key or click on the Mac: "Privacy: couldn’t lock this Mac
   (‹why›); its screen now says to press Control-Command-Q." (no display sleep: a session still streams).
-- "Privacy: not locking this Mac: it has no display to type its password at (issue #298)."
-- "Privacy: unlocked on this Mac itself; its screen stays lit until every device has left." / "Privacy: unlocked from
+- "Privacy: not locking this Mac: it has no display to type its password at (issue #298)." Since 2026-12-21 a Mac with no
+  screen says "Privacy: not locking this Mac: it has no screen, and …" with what is missing (`Words.noDisplay`), and one
+  that is locked, after its line, "Privacy: this Mac has no screen; its lock screen shows on Sill’s display, which stays for
+  the device that comes back."
+- "Privacy: unlocked on this Mac itself; its screen stays lit until every device has left." (with no device connected:
+  "Privacy: unlocked on this Mac itself with no device connected; its screen is lit again.") / "Privacy: unlocked from
   iPad (iPad14,1); this Mac’s screen stays dark."
 - "Privacy: Sill’s main thread hasn’t answered for 10 s while this Mac’s screen was dark; Sill quits so the screen
   isn’t left black, and opens again." / at the next launch: "Privacy: Sill opened again after it quit with this Mac’s
@@ -363,7 +416,8 @@ The menu's card: nothing new (it is covered while dark; open decision 12).
   session's end the display sleeps instead, at a key on the Mac the hint points to ⌃⌘Q, macOS's own lock.
 - **The watchdog** can end Sill (ending every session) only while dark and only after 10 s without a main-thread
   answer; it reopens Sill at most once in 10 minutes, so it is no loop.
-- **Small leaks, named in the docs:** the pointer still shows and moves on the black screen; the Mac's speakers keep
+- **Small leaks, named in the docs:** the pointer still shows and moves on the black screen (until run 6 of PR #400:
+  hidden since, open decision 14 below); the Mac's speakers keep
   playing the session's sound (open decision 13); a Touch Bar keeps showing the front app's controls; with keys
   passing, VoiceOver started at the Mac can read the covered windows aloud (with keys locking, its shortcut locks the
   Mac first).
@@ -389,6 +443,19 @@ but it darkens the screen). It reports, per step:
 4. A tagged posted event and an untagged one: the global monitor tells them apart (needs Accessibility).
 5. An external monitor and Sidecar if present, an HDR video under the window on an XDR panel, Night Shift and True
    Tone on: black stays black.
+
+**G0's results (Noah's Mac14,9, macOS 27.2.1, 2026-11-23 15:19; the report in sill-handoff's
+next/privacy-darken/probe-report.txt).** 1: under S1 to S4 the test window, a Safari video and an Electron app's window
+drew at 99 to 101 % of their uncovered rate and the captures held 57 to 58 frames a second: nothing freezes, so risk 1
+did not happen and no note is needed. 2 (all at 1000): the lock screen came in front (loginwindow, layers 2001 and 2004)
+and Noah locked and unlocked over the black, which stayed until the spell ended; a notification (layer 23), the volume
+indicator (101), Spotlight (23), Mission Control (2 to 20) and Force Quit (996) stayed behind it; the pointer showed;
+another app's window at 1000 was listed in front of the black for a whole spell. 3: a killed probe's black went in 14
+and 16 ms, a stopped one's stayed. 4: NSEvent's global monitor kept the tag; posted events named their poster's process,
+Noah's pointer move process 0 (no key of his reached the report). 5: two screens, Night Shift, True Tone and an HDR
+video: pure black. Chosen from it: level 1501 (above the screen saver's 1000 and the assistive 1500, under the lock
+screen's 2001), opaque, `staysUnderLockScreen` true, Sill's own input by its tag or its process, a click named in the
+hint, and the watchdog built (docs/steps/2026-11-18-privacy-darken.md, run 4).
 
 **G1, the check** (`Tests/checks/privacy`): each rule's cases (both scopes, a move home, the grace and a return
 within it, the lock with and without confirmation, the missing symbol, no display, local keys and movement with keys
@@ -526,7 +593,9 @@ it):**
    (Accessibility calls are bounded at 1 to 1.5 s), and it runs only while dark.
 7. **The observer of the Mac's own input** looks like a keylogger to a cautious reader: it reads no key, the privacy
    page and the code say so, and it exists only while dark.
-8. **#298 and headless Macs**: the lock is refused without a display to type at until #200 is in.
+8. **#298 and headless Macs**: the lock is refused without a display to type at. Since 2026-12-21 Sill's own display for a
+   Mac with no screen (#200) counts while a device can get in again (rule 10); the failure to watch for is the right
+   password refused at a lock screen on it.
 9. **Two people at once** (the owner at the Mac and a remote user both typing): the Mac locks at the first local key;
    whoever has the password wins. Documented, not prevented.
 10. **An active event tap** (open decision 3's alternative) has a known system-wide input hang when Accessibility is
@@ -578,7 +647,9 @@ The recommendation is what the work proceeds with if he says nothing.
     ends with Sill's process, as R0's spirit asks, is unchecked). **Recommend unchanged in this version**, a
     follow-up issue.
 14. **The pointer on the dark screen.** Shown / hidden (needs a private window-server property to hide it while Sill
-    is in the background). **Recommend shown.**
+    is in the background). **Recommend shown.** **Decided, hidden** (Noah, 2026-11-24, after his first try: "The
+    cursor is still shown when darkened"): rule 15 in DarkenPolicy, Settings' Hide the pointer too (on), run 6 of
+    PR #400.
 15. **How #184 lands.** A branch in Saffsanity/sill from its head, so it shows as merged (#355's way) / pushed onto
     addhumal's fork with maintainer edits / redone, crediting him. **Recommend #355's way.**
 16. **One pull request or two.** The lock after a session (#283, #275) first, darkening after G0 / together.

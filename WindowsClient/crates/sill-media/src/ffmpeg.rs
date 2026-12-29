@@ -34,6 +34,10 @@ use crate::video::MediaError;
 pub const AV_PIX_FMT_BGRA: c_int = 28;
 pub const AV_SAMPLE_FMT_FLT: c_int = 3;
 pub const AV_SAMPLE_FMT_FLTP: c_int = 8;
+// AVERROR(EAGAIN) negates the platform's errno. Darwin uses 35, Windows and Linux use 11.
+#[cfg(target_os = "macos")]
+pub const AVERROR_EAGAIN: c_int = -35;
+#[cfg(not(target_os = "macos"))]
 pub const AVERROR_EAGAIN: c_int = -11;
 pub const AVERROR_EOF: c_int = -541_478_725;
 pub const PADDING: usize = 64;
@@ -184,7 +188,34 @@ const SONAMES: [(&str, &[&str]); 3] = [
         &["swscale-9.dll", "swscale-8.dll", "swscale-7.dll"],
     ),
 ];
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const SONAMES: [(&str, &[&str]); 3] = [
+    (
+        "avutil",
+        &[
+            "libavutil.60.dylib",
+            "libavutil.59.dylib",
+            "libavutil.58.dylib",
+        ],
+    ),
+    (
+        "avcodec",
+        &[
+            "libavcodec.62.dylib",
+            "libavcodec.61.dylib",
+            "libavcodec.60.dylib",
+        ],
+    ),
+    (
+        "swscale",
+        &[
+            "libswscale.9.dylib",
+            "libswscale.8.dylib",
+            "libswscale.7.dylib",
+        ],
+    ),
+];
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const SONAMES: [(&str, &[&str]); 3] = [
     (
         "avutil",
@@ -211,6 +242,11 @@ fn search_dirs() -> Vec<Option<PathBuf>> {
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
     {
         dirs.push(Some(d));
+    }
+    #[cfg(target_os = "macos")]
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        dirs.push(Some(PathBuf::from(prefix).join("opt/ffmpeg@8/lib")));
+        dirs.push(Some(PathBuf::from(prefix).join("opt/ffmpeg/lib")));
     }
     // On Linux the dynamic loader's own search; on Windows a last resort (the DLL search path).
     dirs.push(None);

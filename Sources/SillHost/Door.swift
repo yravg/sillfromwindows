@@ -23,7 +23,11 @@ import StreamProtocol
 /// no byte, and judged again at `.preparing`, `.ready` and at kind 19. The verify block decides
 /// trust from the lock-protected TrustSnapshot and the negotiated ALPN (DoorPolicy.trusts).
 /// Refusals, backoffs and handshakes that never finished are counted and reported at most once a
-/// minute, one line each per door.
+/// minute, one line each per door. Devices' connections that never finish theirs one after another,
+/// with none through since, are a run (StallRun, issue #314): the third in a row is said in the menu
+/// (`onStalls`) and the log, and at the home door the server replaces its listener once. The log then
+/// says, in a line of its own, whether macOS's own log has its network filter failing inside this
+/// process (FilterLog, FilterSigns).
 ///
 /// Admitted sessions pass the device gate here, one place for both doors (DeviceGate; with the
 /// floor above "0" the hello, the first message inside TLS, is read before anything is registered,
@@ -79,12 +83,18 @@ final class Door {
     /// source has tried so `DoorPolicy.olderSillTries` times within a minute (a TLS 1.2 client, which
     /// fails the same way, usually tries once).
     var onOlderSill: (() -> Void)?
+    /// Devices' connections stall one after another before their TLS handshake finishes (StallRun.said), or
+    /// no longer do, for the menu.
+    var onStalls: ((Bool) -> Void)?
 
     private struct Pending {
         let connection: NWConnection
         let source: String
         var origin: OriginPolicy.Origin?
         var interface: String?
+        /// Where it came from as it was accepted (`StreamServer.arrivalBeforeStart`), for one that ends
+        /// before its own path says (`origin`).
+        var arrival: (origin: OriginPolicy.Origin, interface: String?)?
         /// Home door: the listener that accepted it included peer-to-peer Wi-Fi (Direct Wireless on).
         var peerToPeer = false
         /// The door refused it (counted in the minute's summary already), so its end costs its
@@ -102,6 +112,8 @@ final class Door {
     private var places: DoorPolicy.Places
     /// Home door: each source's plain tries within the last minute (DoorPolicy.olderSillTry).
     private var olderTries: [String: [CFAbsoluteTime]] = [:]
+    /// Devices' connections that never finished their handshake, one after another, on `clock`.
+    private var stallRun = StallRun()
 
     private lazy var refusals: RefusalSummary = {
         switch kind {
@@ -126,22 +138,18 @@ final class Door {
     /// minute at most per door (the first at once), apart from the refusals: no key was checked.
     private lazy var stalls: RefusalSummary = {
         let door = kind
-        return RefusalSummary(queue: queue, categories: ["timedOut", "closed"]) { c in
-            DoorPolicy.stallLine(door, timedOut: c["timedOut", default: 0], closed: c["closed", default: 0])
-        }
+        return RefusalSummary(queue: queue, categories: []) { DoorPolicy.stallLine(door, $0) }
     }()
 
     /// The addresses and /64s backed off, one line a minute at most per door (the first at once):
     /// "Home door backed off 10.0.0.5 for 300 s: …", or "… 4 sources for 300 s in the last minute:
     /// a, b, c and d; …". Never a device's name: none is known before admission.
     private lazy var backoffs: RefusalSummary = {
-        let door = kind == .home ? "Home door" : "Remote access"
+        let door = DoorPolicy.name(kind)
         let seconds = Int(backoff.rounded())
         return RefusalSummary(queue: queue, categories: []) { c in
-            let keys = c.keys.sorted()
-            let n = keys.count
-            let shown = n <= 4 ? keys : Array(keys.prefix(3)) + ["\(n - 3) more"]
-            let list = shown.count == 1 ? shown[0] : shown.dropLast().joined(separator: ", ") + " and " + shown[shown.count - 1]
+            let n = c.count
+            let list = DoorPolicy.names(c.keys.sorted())
             return n == 1
                 ? "\(door) backed off \(list) for \(seconds) s: its connections waited without being admitted, or were refused."
                 : "\(door) backed off \(n) sources for \(seconds) s in the last minute: \(list); their connections waited without being admitted, or were refused."
@@ -173,6 +181,32 @@ final class Door {
             self?.verify(fp, alpn) ?? false
         }
     }
+
+    /// The observer below TLS on this door's listener (TLSGroupObserver; docs/post-quantum-plan.md,
+    /// step 1): one line per connection saying which key-exchange group its handshake negotiated,
+    /// what the device offered, and the hellos' sizes; 20 a minute at most (TLSHello.Lines), but every
+    /// one on a test host, whose gate counts them. Nothing else changes: it reads the two hellos
+    /// in plain and steps aside, and it never refuses a connection.
+    func observeKeyExchange(_ params: NWParameters) {
+        let door = kind == .home ? "Home door" : "Remote door"
+        TLSGroupObserver.add(to: params) { [keyExchangeLines, testHost] o, remote in
+            var from = ""
+            if case .hostPort(let host, _)? = remote { from = " (\(StreamServer.addressText(host).text))" }
+            let line = "\(door): \(TLSHello.logLine(o))\(from)"
+            if let written = testHost ? line : keyExchangeLines.take(line, now: Self.clock()) { print(written) }
+        }
+    }
+
+    /// The door's TLSHello.Lines, for every listener it has (a report comes on its connection's queue).
+    private final class KeyExchangeLines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lines = TLSHello.Lines()
+        func take(_ line: String, now: Double) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            return lines.take(line, now: now)
+        }
+    }
+    private let keyExchangeLines = KeyExchangeLines()
 
     // MARK: Admission
 
@@ -211,7 +245,8 @@ final class Door {
         // The origin before the connection starts: once started, TLS answers a ClientHello that is
         // already waiting with the whole server flight, the Mac's certificate included, before any
         // state callback could refuse it. A source this door does not admit gets no byte.
-        if let a = server.arrivalBeforeStart(of: c, remoteDoor: kind == .remote),
+        let arrival = server.arrivalBeforeStart(of: c, remoteDoor: kind == .remote)
+        if let a = arrival,
            let word = DoorPolicy.refusalBeforeStart(kind, origin: a.origin, internetAccess: trust.snapshot.internetAccess) {
             c.cancel()
             refusals.count(word)
@@ -224,7 +259,7 @@ final class Door {
             refusals.count("limit")
             return
         }
-        pending[id] = Pending(connection: c, source: source, peerToPeer: peerToPeer)
+        pending[id] = Pending(connection: c, source: source, arrival: arrival, peerToPeer: peerToPeer)
         armDeadline(id, now: now)
         c.stateUpdateHandler = { [weak self] state in self?.stateChanged(id, c, state) }
         c.start(queue: queue)
@@ -267,6 +302,7 @@ final class Door {
             _ = checkOrigin(id, c)
         case .ready:
             places.ready(id, now: Self.clock())
+            if let p = pending[id] { gotIn(p) }
             readyArrived(id, c)
         case .failed(let e):
             c.cancel()
@@ -344,7 +380,8 @@ final class Door {
         if kind == .remote, name == nil { c.cancel(); return }    // atReady admits only a paired key here
         let origin = p.origin ?? .loopback
         // Home: the iPhone or iPad behind the cable, read once, as the session is admitted.
-        let cable = kind == .home ? cableDevice(of: c).flatMap { $0.serial }.map(CableLink.deviceID) : nil
+        let ancestry = kind == .home ? cableDevice(of: c) : nil
+        let cable = ancestry?.serial.map(CableLink.deviceID)
         server.gate(c) { [weak self] hello in
             guard let self, let server = self.server else { c.cancel(); return }
             var snapshot = t
@@ -362,11 +399,11 @@ final class Door {
             switch self.kind {
             case .remote:
                 guard let paired = snapshot.paired[fp] else { c.cancel(); return }
-                let label = OriginPolicy.label(origin, interface: p.interface, serviceName: p.interface.flatMap { snapshot.serviceNames[$0] }) ?? "by address"
+                let label = OriginPolicy.label(origin, interface: p.interface, serviceName: p.interface.flatMap { snapshot.serviceNames[$0] }) ?? String(localized: "by address")
                 server.serve(c, route: .remote(origin: origin, label: label, fingerprint: fp, name: paired), hello: hello,
                              admitted: { print("Remote client connected: \(paired) \(label) (\(endpoint))") })
             case .home:
-                let peer = ClientRoute.Peer(fingerprint: fp, name: snapshot.paired[fp], cableDevice: cable)
+                let peer = ClientRoute.Peer(fingerprint: fp, name: snapshot.paired[fp], cableDevice: cable, cableMbps: ancestry?.mbps)
                 server.serve(c, route: .home(origin, peer: peer), hello: hello, admitted: { print("Client connected: \(endpoint)") })
             }
         }
@@ -395,7 +432,8 @@ final class Door {
     /// held back toward its deadline), then DoorPolicy.pairing says how it is treated: judged on the
     /// main actor (an ask at home, or a proof for the pairing window), or, for an ask at the remote
     /// door and for a request of a later generation (`v` not 1) at either, answered `closed` here
-    /// with no try counted. One kind 20 back, then closed once that is sent (or after 250 ms). A
+    /// with no try counted. One kind 20 back, then closed once that is sent (or after 250 ms); to a
+    /// device that waits for this Mac's person (`PairRequest.waits`), one more before it. A
     /// device that goes away before its kind 19 is not refused, only closed. Pairing is never
     /// refused for the device's age (DeviceGate judges sessions only): a device too old for this
     /// Mac's sessions can still pair, and hears the update notice when it connects.
@@ -425,6 +463,12 @@ final class Door {
                     queue.async {
                         let message = StreamMessage(kind: .pairResult, timestamp: Date().timeIntervalSince1970, isKeyframe: false,
                                                     payload: Wire.encode(result)).serialized()
+                        // The device waits for this Mac's person (CableAsk): another kind 20 follows on this connection,
+                        // which whoever holds `reply` keeps until then.
+                        if result.waiting == true {
+                            c.send(content: message, completion: .contentProcessed { _ in })
+                            return
+                        }
                         c.send(content: message, completion: .contentProcessed { _ in c.cancel() })
                         queue.asyncAfter(deadline: .now() + 0.25) { c.cancel() }
                     }
@@ -460,6 +504,14 @@ final class Door {
     func cableDevice(of c: NWConnection) -> CableLink.Ancestry? {
         guard kind == .home, let s = Self.source(of: c) else { return nil }
         return cableDevice(s, ownAddresses: InterfaceSnapshot.ownAddresses())
+    }
+
+    /// What is at the other end of the cable on interface `scope` now, read afresh: a question about a device leaves when
+    /// it is unplugged (CableQuestions.look). Any thread.
+    func cableNow(_ scope: String) -> CableLink.Ancestry? {
+        if let cableStandIn, scope == cableStandIn { return CableLink.testAncestry }
+        let a = InterfaceSnapshot.readCable(scope).ancestry
+        return CableLink.isPhoneOrPadCable(a) ? a : nil
     }
 
     private func cableDevice(_ s: (bytes: [UInt8], scope: String?, display: String), ownAddresses: Set<[UInt8]>) -> CableLink.Ancestry? {
@@ -537,9 +589,11 @@ final class Door {
             case .refused(let word)?:
                 refused = true
                 refusals.count(word)
+                gotIn(p)            // the door judged what it sent: nothing held it
             case .olderSill?:
                 older = true
                 refusals.count("older")
+                gotIn(p)
                 let seen = DoorPolicy.olderSillTry(olderTries[p.source] ?? [], now: CFAbsoluteTimeGetCurrent())
                 olderTries[p.source] = seen.tries
                 if seen.shown { onOlderSill?() }
@@ -548,11 +602,73 @@ final class Door {
             }
         }
         if !refused, !older, !p.dropped, let w = places.waited(id, now: Self.clock()), !w.ready,
-           let category = DoorPolicy.stall(timedOut: p.timedOut, held: w.held) {
-            stalls.count(category)
+           let end = DoorPolicy.stall(timedOut: p.timedOut, held: w.held, failedHere: error.map(Self.failedHere) ?? false) {
+            stalls.count(DoorPolicy.stallCount(end, from: from(p)))
             Stats.shared.bump("door.stalled")
+            stalled(p)
         }
         take(id, p.dropped ? .dropped : refused ? .refused : p.timedOut ? .timedOut : .ended)
+    }
+
+    /// macOS failed the connection on this Mac's side (DoorPolicy.failedHere), and not TLS or the other end.
+    private static func failedHere(_ error: NWError) -> Bool {
+        if case .posix(let code) = error { return DoorPolicy.failedHere(errno: code.rawValue) }
+        return false
+    }
+
+    // MARK: Connections that stall one after another (StallRun; issue #314)
+
+    /// TEST ONLY, on a test host: SILL_TEST_STALLS=1 counts a connection from this Mac as a device's here, and has the
+    /// server replace its listener though it is not Sill.app's (`StreamServer.replaceStalledListener`), so a gate on
+    /// loopback can watch a run.
+    static let testStalls = ProcessInfo.processInfo.environment["SILL_TEST_STALLS"] == "1"
+
+    /// Where a connection came from, as the log names it: the address with its scope, or with the interface it arrived on
+    /// ("fe80::1%en0", "192.168.1.30 on en0").
+    private func from(_ p: Pending) -> String {
+        let display = Self.source(of: p.connection)?.display ?? p.source
+        guard !display.contains("%"), let interface = p.interface ?? p.arrival?.interface else { return display }
+        return "\(display) on \(interface)"
+    }
+
+    /// Whether it says anything about what holds a device's connections (StallRun.counts).
+    private func isADevices(_ p: Pending) -> Bool {
+        if testHost, Self.testStalls { return true }
+        let mine = Self.source(of: p.connection).map { DoorPolicy.isFromThisMac(source: $0.bytes, ownAddresses: InterfaceSnapshot.ownAddresses()) } ?? true
+        return StallRun.counts(origin: (p.origin ?? p.arrival?.origin ?? .internet).rawValue, fromThisMac: mine)
+    }
+
+    /// One more that never finished its handshake. Not while a device is connected through this door: something lets
+    /// devices in then.
+    private func stalled(_ p: Pending) {
+        guard isADevices(p), server?.servesDevice(remote: kind == .remote) != true else { return }
+        let now = Self.clock(), door = DoorPolicy.name(kind)
+        switch stallRun.stalled(from: from(p), now: now) {
+        case .nothing: break
+        case .say(let replace):
+            let replacing = replace && kind == .home && server?.replaceStalledListener() == true
+            if replacing { stallRun.replaced(now: now) }
+            print(StallRun.sayLine(door: door, count: stallRun.count, from: DoorPolicy.names(stallRun.from), replacing: replacing))
+            // What macOS's own log has of its network filter inside this process, in a line of its own a moment later:
+            // the reporters of #314 found the cause there, with Terminal (FilterSigns). Off this queue.
+            FilterLog.read(last: StallRun.span) { print(FilterSigns.line(door: door, $0, minutes: Int(StallRun.span / 60))) }
+            onStalls?(true)
+        case .noHelp: print(StallRun.noHelpLine(door: door))
+        }
+        guard stallRun.said else { return }
+        // Over by itself once nobody has tried for that long.
+        queue.asyncAfter(deadline: .now() + StallRun.span + 1) { [weak self] in
+            guard let self, stallRun.isOver(now: Self.clock()) else { return }
+            stallRun.forget()
+            onStalls?(false)
+        }
+    }
+
+    /// A handshake finished, whatever its key was good for: nothing holds this door's connections (any more).
+    private func gotIn(_ p: Pending) {
+        guard stallRun.count > 0, isADevices(p), case .over(let ago) = stallRun.gotIn(now: Self.clock()) else { return }
+        print(StallRun.overLine(door: DoorPolicy.name(kind), replacedAgo: ago))
+        onStalls?(false)
     }
 
     /// Forgets stale per-source records, so a scan from many addresses cannot grow them for ever.
@@ -567,6 +683,7 @@ extension InterfaceSnapshot.CableReading {
     /// As CableLink judges it: the first USB host device above the interface; nil when none is.
     var ancestry: CableLink.Ancestry? {
         guard usbDevice else { return nil }
-        return CableLink.Ancestry(ncm: ncm, vendor: vendor, productName: productName, serial: serial, session: session)
+        return CableLink.Ancestry(ncm: ncm, vendor: vendor, productName: productName, serial: serial, session: session,
+                                  mbps: usbSpeed.map { $0 / 1_000_000 })
     }
 }

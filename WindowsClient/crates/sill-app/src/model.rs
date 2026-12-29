@@ -15,6 +15,8 @@ use sill_proto::menu::MacMenu;
 use sill_proto::settings::{HostSettingsChange, HostSettingsState};
 use sill_proto::switcher::{AppInfo, StreamSource, WindowAction, WindowInfo};
 
+pub const ON_MAC: bool = cfg!(target_os = "macos");
+
 /// What the UI asks for. Every control sends one of these; nothing else reaches the Mac.
 /// (`WindowCommand` keeps the wire's name for kind 15.)
 #[allow(clippy::enum_variant_names)]

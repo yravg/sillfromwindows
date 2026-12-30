@@ -1078,10 +1078,15 @@ impl Controller {
         match a.result {
             Ok(AskAnswer::Shown { mac_fingerprint } | AskAnswer::OpenOnMac { mac_fingerprint }) => {
                 self.pending_ask = Some(PendingAsk {
-                    target: a.target,
+                    target: a.target.clone(),
                     fp: mac_fingerprint,
                 });
-                self.update(|m| m.connect.pairing = PairingState::CodeShown { mac: name });
+                self.update(|m| {
+                    m.connect.pairing = PairingState::CodeShown {
+                        mac: name,
+                        target: a.target,
+                    }
+                });
             }
             Ok(AskAnswer::Locked { .. }) => {
                 let w = format!("{name} is locked. Unlock it, then try again.");

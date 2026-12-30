@@ -116,6 +116,7 @@ pub enum PairingState {
     /// The Mac answered "shown": its code is on its screen now.
     CodeShown {
         mac: String,
+        target: String,
     },
     Paired {
         mac: String,
